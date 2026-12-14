@@ -710,15 +710,24 @@ def range_distances_pct(position):
     return (price - lo) / price * 100.0, (hi - price) / price * 100.0
 
 
+MIN_FEE_AGE_DAYS = 7  # piso de idade p/ estimativa não inflar posição nova
+
+
 def fees_per_day(positions, movements=None, today=None):
-    """Estimativa de fees/dia: fees totais de cada posição ativa / idade."""
+    """Estimativa de fees/dia: fees totais / idade, com piso de 7 dias.
+
+    Sem o piso, uma posição de 1 dia com US$ 0,53 de fees pareceria
+    render US$ 0,53/dia para sempre e a meta pareceria atingida no
+    primeiro dia. Fees pendentes contam (são suas, só não coletadas),
+    mas o valor em USD varia com o preço dos tokens até a coleta.
+    """
     total = 0.0
     for pos in positions:
         if not pos.get("active", True):
             continue
         age = position_age_days(pos, movements, today)
         if age:
-            total += position_fees_total(pos) / age
+            total += position_fees_total(pos) / max(age, MIN_FEE_AGE_DAYS)
     return total
 
 
@@ -1537,9 +1546,12 @@ def tab_meta(data):
     c4.metric("Coletado últimos 30 dias", fmt_usd(collected_30d))
     st.progress(min(progress / 100.0, 1.0),
                 text=f"Progresso rumo a {fmt_brl(goal_brl)}/dia: {progress:.1f}%")
-    st.caption("Fees/dia = (fees acumuladas + coletadas) de cada posição ativa "
-               "divididas pela idade da posição. É média histórica, não garantia: "
-               "fora da faixa a coleta para, e volume/APR variam.")
+    st.caption("Fees/dia = (fees pendentes + coletadas) de cada posição ativa "
+               "divididas pela idade, com piso de 7 dias para posição nova não "
+               "inflar a estimativa. Fees pendentes já são suas, mas o valor em "
+               "USD varia com o preço dos tokens até coletar — coletar trava o "
+               "valor. É média histórica, não garantia: fora da faixa a coleta "
+               "para, e volume/APR variam.")
 
     st.subheader("📈 Escada de metas (R$/dia em taxas)")
     ladder = []
@@ -1565,6 +1577,58 @@ def tab_meta(data):
                "fees por real investido; pools de APR maior pedem menos capital, "
                "mas com risco muito maior de IL e de queda do token.")
 
+    st.subheader("💰 PnL geral (todas as posições ativas)")
+    total_principal = sum(_f(p["current_value"]) for p in positions)
+    fees_pending = sum(_f(p["fees_accumulated"]) for p in positions)
+    fees_collected = sum(_f(p["fees_collected"]) for p in positions)
+    total_gas = sum(_f(m.get("gas_usd")) for m in movements)
+    principal_change = total_principal - total_capital
+    pnl_total = total_principal + fees_pending + fees_collected \
+        - total_gas - total_capital
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total investido", fmt_usd(total_capital),
+              delta=fmt_brl(total_capital * usd_brl))
+    c2.metric("Principal atual", fmt_usd(total_principal),
+              delta=f"{fmt_usd(principal_change)} vs investido")
+    c3.metric("Fees pendentes + coletadas",
+              fmt_usd(fees_pending + fees_collected),
+              delta=f"pendentes {fmt_usd(fees_pending)} · "
+                    f"coletadas {fmt_usd(fees_collected)}")
+    c4.metric("Gas registrado", fmt_usd(total_gas))
+    c1, c2 = st.columns(2)
+    c1.metric("PnL total", fmt_usd(pnl_total),
+              delta=fmt_brl(pnl_total * usd_brl))
+    c2.metric("PnL % sobre investido",
+              fmt_pct(pnl_total / total_capital * 100.0
+                      if total_capital else None, 2))
+    st.caption("PnL = principal atual + fees pendentes + fees coletadas "
+               "− gas registrado − total investido. O principal varia com o "
+               "preço dos tokens (desvalorização/valorização) e as fees "
+               "pendentes também, até coletar. Gas só entra se registrado "
+               "nas movimentações — hoje quase tudo está zerado, então o "
+               "PnL real é um pouco menor que o exibido.")
+    pnl_rows = []
+    for pos in positions:
+        gas_pos = sum(_f(m.get("gas_usd")) for m in movements
+                      if m.get("position_id") == pos.get("id"))
+        pnl_pos = (_f(pos["current_value"]) + position_fees_total(pos)
+                   - gas_pos - _f(pos["capital_invested"]))
+        pnl_rows.append({
+            "Posição": f"{pos['pool']} ({pos['network']})",
+            "Investido": fmt_usd(pos["capital_invested"]),
+            "Principal atual": fmt_usd(pos["current_value"]),
+            "Fees pendentes": fmt_usd(pos["fees_accumulated"]),
+            "Fees coletadas": fmt_usd(pos["fees_collected"]),
+            "Gas": fmt_usd(gas_pos),
+            "PnL": fmt_usd(pnl_pos),
+            "PnL %": fmt_pct(position_roi_pct(pos), 2),
+        })
+    if pd is not None and pnl_rows:
+        st.dataframe(pd.DataFrame(pnl_rows), width="stretch",
+                     hide_index=True)
+    elif pnl_rows:
+        st.table(pnl_rows)
+
     st.subheader("Resumo do portfólio")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Capital em pools", fmt_usd(total_capital))
@@ -1583,7 +1647,9 @@ def tab_meta(data):
             new_rate = c2.number_input("USD/BRL", min_value=0.01, step=0.01,
                                        value=float(usd_brl))
             if st.form_submit_button("Salvar"):
-                data["settings"] = {"goal_brl_per_day": new_goal, "usd_brl": new_rate}
+                data["settings"] = {**data["settings"],
+                                    "goal_brl_per_day": new_goal,
+                                    "usd_brl": new_rate}
                 save_data(data)
                 st.success("Configurações salvas.")
                 st.rerun()
