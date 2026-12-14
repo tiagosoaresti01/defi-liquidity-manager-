@@ -1,0 +1,2136 @@
+"""
+DeFi Liquidity Manager — painel de pools de liquidez (Streamlit).
+
+Foco: acompanhar coleta de taxas rumo à escada de metas
+(R$ 1 → 2 → 3 → 5 → 10/dia), posições CLMM/AMM, movimentações,
+oportunidades em três camadas (Base/BaniPool, Pares Correlacionados/
+DefiLlama e Radar Degen/GeckoTerminal) e simulação de faixa de preço.
+
+Segurança:
+- Nenhuma seed phrase/chave privada de carteira é usada ou pedida.
+- Endereços de carteira aqui são apenas públicos, para referência.
+- Hospedagem (Streamlit Community Cloud + Supabase): se os secrets
+  SUPABASE_URL e SUPABASE_KEY existirem (st.secrets ou variáveis de
+  ambiente), o estado (positions/movements/settings) é lido/gravado
+  na tabela portfolio_state do Supabase via REST, e a senha vem do
+  secret DASHBOARD_PASSWORD. Sem esses secrets, usa o portfolio.json
+  local (comportamento Colab/local original, seed e migração intactos).
+- NENHUM segredo real fica neste código — só os NOMES dos secrets.
+  A SUPABASE_KEY (service_role) vive apenas nos secrets do Streamlit,
+  no servidor; nunca vai para o navegador nem para o GitHub.
+"""
+
+import csv
+import hashlib
+import hmac
+import io
+import json
+import math
+import os
+import re
+import shutil
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+try:
+    import streamlit as st
+except ImportError:  # permite importar/testar as funções puras sem Streamlit
+    st = None
+
+try:
+    import pandas as pd
+except ImportError:
+    pd = None
+
+try:
+    import requests
+except ImportError:  # fallback urllib na camada Supabase
+    requests = None
+
+
+# ----------------------------------------------------------------------
+# Configuração e constantes
+# ----------------------------------------------------------------------
+
+def default_json_path():
+    """Caminho do arquivo de dados (sobrescrevível por variável de ambiente)."""
+    env = os.environ.get("PORTFOLIO_JSON_PATH")
+    if env:
+        return Path(env)
+    if Path("/content").exists():  # Google Colab
+        return Path("/content/DeFi_Liquidity_Manager/data/portfolio.json")
+    return Path(__file__).resolve().parent / "data" / "portfolio.json"
+
+
+JSON_PATH = default_json_path()
+
+NETWORKS = ["Solana", "Polygon", "Base", "Arbitrum", "Robinhood Chain",
+            "BNB Chain", "Avalanche", "Optimism", "Ethereum", "Outra"]
+ACTIONS = ["abertura", "aumento", "coleta", "rebalanceamento",
+           "retirada", "fechamento"]
+DEFAULT_USD_BRL = 5.40  # apenas padrão editável na aba Meta & Coletas
+
+BANIPOOL_API_URL = "https://banipool.com/api/v1/pools"
+BANIPOOL_CHAINS = ["todas", "solana", "polygon", "base", "arbitrum",
+                   "robinhood", "bnb", "ethereum"]
+
+# GeckoTerminal: API pública, sem chave. Slugs verificados ao vivo em
+# 2026-12-13 (Polygon é "polygon_pos", não "polygon").
+GECKO_API_BASE = "https://api.geckoterminal.com/api/v2"
+GECKO_NETWORKS = {
+    "Robinhood Chain": "robinhood",
+    "Polygon": "polygon_pos",
+    "Base": "base",
+    "Solana": "solana",
+    "Arbitrum": "arbitrum",
+}
+GECKO_SOURCES = {
+    "Em alta (trending)": "trending_pools",
+    "Maior volume": "pools",
+    "Novas pools": "new_pools",
+}
+GOAL_LADDER_BRL = [1.0, 2.0, 3.0, 5.0, 10.0]
+
+# DefiLlama Yields: API pública, sem chave. Pares correlacionados são
+# pools multi-token com ilRisk="no" e stablecoin=false (ex.: ETH/wstETH,
+# WBTC/cbBTC): os dois lados representam quase o mesmo ativo, então a
+# disparidade de preço entre eles é mínima — sem ser stablecoin.
+DEFILLAMA_YIELDS_URL = "https://yields.llama.fi/pools"
+CORRELATED_CHAINS = ["Solana", "Polygon", "Robinhood Chain", "Base",
+                     "Arbitrum"]
+# Vaults/automação e mercados de token único disfarçados de par: fora.
+CORRELATED_EXCLUDE_PROJECTS = {"gmx-evm", "beefy", "stake-dao-yield",
+                               "kamino-liquidity"}
+
+# Links de pool (verificados ao vivo em 2026-12-13). Regra de ouro:
+# link direto só a partir de ENDEREÇO vindo da API, nunca só do nome
+# do par (token cópia tem o mesmo nome). Sem endereço/mapeamento
+# confiável, a célula fica vazia ou abre a lista/busca da DEX.
+# Uniswap: explore/pools/{chain}/{endereço} (v2/v3/v4; no v4 o
+# "endereço" é o poolId de 32 bytes).
+UNISWAP_CHAIN_SLUGS = {"ethereum", "polygon", "base", "arbitrum",
+                       "robinhood"}
+# PoolManager da Uniswap v4 por chainId — a BaniPool usa
+# {manager}-{poolId} no caminho da página da pool. Valores tirados
+# dos links da própria BaniPool (verificados em 2026-12-13).
+UNISWAP_V4_POOL_MANAGERS = {
+    "1": "0x000000000004444c5dc75cb358380d2e3de08a90",
+    "137": "0x67366782805870060151383f4bbff9dab53e5cd6",
+    "8453": "0x498581ff718922c3f8e6a244956af099b2652b2b",
+    "42161": "0x360e68faccca8ca495c1b759fd9eee466db9fb32",
+    "4663": "0x8366a39cc670b4001a1121b8f6a443a643e40951",
+}
+# Página de pools/busca da DEX, p/ quando a fonte não traz o endereço
+# da pool (DefiLlama) ou o protocolo não tem deep link confiável.
+DEX_POOLS_PAGES = {
+    "orca": "https://www.orca.so/pools",
+    "orca-dex": "https://www.orca.so/pools",
+    "raydium-clmm": "https://raydium.io/liquidity-pools/",
+    "raydium-amm": "https://raydium.io/liquidity-pools/",
+    "meteora-dlmm": "https://app.meteora.ag/dlmm",
+    "aerodrome": "https://aerodrome.finance/liquidity",
+    "aerodrome-v1": "https://aerodrome.finance/liquidity",
+    "aerodrome-slipstream": "https://aerodrome.finance/liquidity",
+    "curve-dex": "https://curve.finance/dex",
+    "camelot-v3": "https://app.camelot.exchange",
+    "kyberswap-fairflow": "https://kyberswap.com/earn",
+}
+
+
+# ----------------------------------------------------------------------
+# Modelo de dados: seed, migração e persistência
+# ----------------------------------------------------------------------
+
+def _new_id():
+    return str(uuid.uuid4())
+
+CHUMP_NFT_ID = "1811375"
+CHUMP_POOL_ADDRESS = "0x714442e9a611f8561a7df108d6d925132937cfb8"
+CHUMP_TOKEN_ADDRESS = "0x0e0d2c89a5a019fe1cf762e5e33187631dacc21b"
+
+
+def chump_position(pos_id=None):
+    """Posição degen CHUMP/WETH aberta em 2026-12-13 (NFT #1811375).
+
+    Valores em USD convertidos da foto de abertura (posição exibida de
+    R$ 89,48–90,00; teste degen de ~R$ 100 com reserva de gas/troco
+    fora da posição). Faixa em US$/CHUMP, ticks 134800–149600.
+    """
+    return {
+        "id": pos_id or _new_id(),
+        "network": "Robinhood Chain",
+        "protocol": "Uniswap V3",
+        "pool": "CHUMP/WETH",
+        "type": "CLMM",
+        "capital_invested": 15.75,
+        "fees_accumulated": 0.0007,
+        "fees_collected": 0.0,
+        "current_value": 15.60,
+        "fee_tier": 1.0,
+        "range_min": 0.00047,
+        "range_max": 0.00208,
+        "current_price": 0.00099,
+        "opened_at": "2026-12-13",
+        "wallet_address": "0x4FACC2d8B4ED56652BF2D4b9E76e9B18749baB55",
+        "notes": "NFT #1811375. Teste degen de ~R$ 100 (posição ~R$ 90 + "
+                 "reserva de gas/troco). Depósito de 0,0053 ETH + "
+                 "7.910,79 CHUMP; faixa aprox. US$ 0,00047–0,00208 "
+                 "(ticks 134800–149600), dentro da faixa na abertura; "
+                 "fees iniciais R$ 0,00414. Pool "
+                 "0x714442e9a611f8561a7df108d6d925132937cfb8; token CHUMP "
+                 "0x0e0d2c89a5a019fe1cf762e5e33187631dacc21b.",
+        "active": True,
+        "in_range_manual": True,
+    }
+
+
+def chump_opening_movement(pos_id):
+    return {
+        "id": _new_id(), "position_id": pos_id, "date": "2026-12-13",
+        "action": "abertura", "amount_usd": 15.75, "fees_usd": 0.0,
+        "gas_usd": 0.0, "tx_hash": "",
+        "notes": "Abertura NFT #1811375: depósito de 0,0053 ETH + "
+                 "7.910,79 CHUMP (posição exibida R$ 89,48–90,00). "
+                 "Rota: Binance POL→ETH, saque pela Optimism e bridge "
+                 "Relay para a Robinhood Chain.",
+    }
+
+
+def ensure_chump_position(data):
+    """Adiciona a CHUMP/WETH uma única vez, sem tocar no restante.
+
+    Idempotente: identifica a posição pelo NFT #1811375 nas notas e
+    grava o marcador settings["seeded_positions"] para não recriar a
+    posição caso o usuário a exclua depois. A movimentação de abertura
+    só entra se ainda não existir para essa posição.
+    """
+    settings = data.setdefault("settings", {})
+    seeded = settings.get("seeded_positions")
+    if not isinstance(seeded, list):
+        seeded = []
+    settings["seeded_positions"] = seeded
+    existing = next(
+        (pos for pos in data["positions"]
+         if CHUMP_NFT_ID in str(pos.get("notes") or "")
+         or CHUMP_POOL_ADDRESS in str(pos.get("notes") or "").lower()),
+        None,
+    )
+    if existing is None and CHUMP_NFT_ID not in seeded:
+        existing = chump_position()
+        data["positions"].append(existing)
+    if existing is not None:
+        has_opening = any(
+            m.get("position_id") == existing["id"]
+            and m.get("action") == "abertura"
+            and CHUMP_NFT_ID in str(m.get("notes") or "")
+            for m in data["movements"]
+        )
+        if not has_opening:
+            data["movements"].append(chump_opening_movement(existing["id"]))
+    if CHUMP_NFT_ID not in seeded:
+        seeded.append(CHUMP_NFT_ID)
+    return data
+
+
+def seed_data():
+    """Dados iniciais: posições Polygon e CHUMP/WETH (2026-12-13).
+
+    capital_invested usa US$ 40,00 (valor do painel original do usuário);
+    os depósitos on-chain somam aproximadamente US$ 43 — ajuste no painel
+    se quiser usar o valor on-chain.
+    """
+    pos_id = _new_id()
+    position = {
+        "id": pos_id,
+        "network": "Polygon",
+        "protocol": "Uniswap V3",
+        "pool": "WETH/USDT0",
+        "type": "CLMM",
+        "capital_invested": 40.00,
+        "fees_accumulated": 1.40,
+        "fees_collected": 0.0,
+        "current_value": 39.30,
+        "fee_tier": 0.05,
+        "range_min": 1446.7,
+        "range_max": 1939.19,
+        "current_price": 1478.94,
+        "opened_at": "2026-11-25",
+        "wallet_address": "0x4FACC2d8B4ED56652BF2D4b9E76e9B18749baB55",
+        "notes": "NFT #3007702. Capital de US$ 40 do painel original; "
+                 "depósitos on-chain ~US$ 43. Foto de 2026-12-13.",
+        "active": True,
+        "in_range_manual": True,
+    }
+    movements = [
+        {
+            "id": _new_id(), "position_id": pos_id, "date": "2026-11-25",
+            "action": "abertura", "amount_usd": 0.0, "fees_usd": 0.0,
+            "gas_usd": 0.0,
+            "tx_hash": "0x7cceddd3479f3bcd6798ab5c7fc9ab111148f9bd8f7aae9e5f028f7da7ece590",
+            "notes": "Depósito de 0,006147435 WETH + 10,98 USDT0.",
+        },
+        {
+            "id": _new_id(), "position_id": pos_id, "date": "2026-12-01",
+            "action": "aumento", "amount_usd": 0.0, "fees_usd": 0.0,
+            "gas_usd": 0.0,
+            "tx_hash": "0x3d0696a246da0c7787474a460eaf2c8f173f65947a8080d8b675c6ddee2cedf5",
+            "notes": "Depósito adicional de 0,005993844 WETH + 11,66 USDT0.",
+        },
+    ]
+    chump = chump_position()
+    movements.append(chump_opening_movement(chump["id"]))
+    return {
+        "positions": [position, chump],
+        "movements": movements,
+        "settings": {"goal_brl_per_day": 1.0, "usd_brl": DEFAULT_USD_BRL,
+                     "seeded_positions": [CHUMP_NFT_ID]},
+    }
+
+
+def _f(value, default=0.0):
+    """Converte para float com segurança."""
+    try:
+        if value is None or value == "":
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_position(raw):
+    raw = raw or {}
+    return {
+        "id": str(raw.get("id") or _new_id()),
+        "network": raw.get("network") or "",
+        "protocol": raw.get("protocol") or "",
+        "pool": raw.get("pool") or "",
+        "type": raw.get("type") or "CLMM",
+        "capital_invested": _f(raw.get("capital_invested")),
+        "fees_accumulated": _f(raw.get("fees_accumulated")),
+        "fees_collected": _f(raw.get("fees_collected")),
+        "current_value": _f(raw.get("current_value")),
+        "fee_tier": _f(raw.get("fee_tier"), None) if raw.get("fee_tier") not in (None, "") else None,
+        "range_min": _f(raw.get("range_min"), None) if raw.get("range_min") not in (None, "") else None,
+        "range_max": _f(raw.get("range_max"), None) if raw.get("range_max") not in (None, "") else None,
+        "current_price": _f(raw.get("current_price"), None) if raw.get("current_price") not in (None, "") else None,
+        "opened_at": raw.get("opened_at") or "",
+        "wallet_address": raw.get("wallet_address") or "",
+        "notes": raw.get("notes") or "",
+        "active": bool(raw.get("active", True)),
+        "in_range_manual": bool(raw.get("in_range_manual", raw.get("in_range", False))),
+    }
+
+
+def normalize_movement(raw):
+    raw = raw or {}
+    return {
+        "id": str(raw.get("id") or _new_id()),
+        "position_id": str(raw.get("position_id") or ""),
+        "date": raw.get("date") or "",
+        "action": raw.get("action") if raw.get("action") in ACTIONS else "coleta",
+        "amount_usd": _f(raw.get("amount_usd")),
+        "fees_usd": _f(raw.get("fees_usd")),
+        "gas_usd": _f(raw.get("gas_usd")),
+        "tx_hash": raw.get("tx_hash") or "",
+        "notes": raw.get("notes") or "",
+    }
+
+
+def migrate_data(raw):
+    """Converte qualquer formato conhecido para o formato atual.
+
+    Formato antigo: {"wallets": [{... "fees_collected" era, na prática,
+    fees acumuladas, "address", "in_range"}]}.
+    Formato atual: {"positions": [...], "movements": [...], "settings": {...}}.
+    Nunca descarta posições existentes.
+    """
+    if not isinstance(raw, dict):
+        raw = {}
+    positions = []
+    if isinstance(raw.get("positions"), list):
+        positions = [normalize_position(p) for p in raw["positions"]]
+    elif isinstance(raw.get("wallets"), list):
+        for old in raw["wallets"]:
+            old = dict(old or {})
+            # No painel antigo, "fees_collected" era preenchido como
+            # "Fees Acumuladas"; preservamos como acumuladas.
+            old["fees_accumulated"] = old.get("fees_accumulated", old.get("fees_collected", 0))
+            old["fees_collected"] = 0.0
+            addr = old.get("address") or ""
+            old["wallet_address"] = "" if addr == "Manual" else addr
+            old["in_range_manual"] = bool(old.get("in_range", False))
+            positions.append(normalize_position(old))
+    movements = [normalize_movement(m) for m in raw.get("movements", [])
+                 if isinstance(m, dict)] if isinstance(raw.get("movements"), list) else []
+    settings_raw = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
+    seeded = settings_raw.get("seeded_positions")
+    settings = {
+        "goal_brl_per_day": _f(settings_raw.get("goal_brl_per_day"), 1.0) or 1.0,
+        "usd_brl": _f(settings_raw.get("usd_brl"), DEFAULT_USD_BRL) or DEFAULT_USD_BRL,
+        "seeded_positions": [str(x) for x in seeded] if isinstance(seeded, list) else [],
+    }
+    data = {"positions": positions, "movements": movements, "settings": settings}
+    return ensure_chump_position(data)
+
+
+# ----------------------------------------------------------------------
+# Armazenamento: Supabase (nuvem) ou portfolio.json local (fallback)
+# ----------------------------------------------------------------------
+# Com SUPABASE_URL + SUPABASE_KEY nos secrets, o estado inteiro fica
+# numa única linha (id=1) da tabela portfolio_state, coluna data jsonb.
+# Sem secrets, tudo funciona como antes (Colab/local). Passar `path`
+# explicitamente força o arquivo local (usado nos testes e no backup).
+
+def get_secret(name):
+    """Lê um secret de st.secrets (Streamlit Cloud) ou do ambiente.
+
+    Retorna "" se não existir. Nunca registra o valor em log/tela.
+    """
+    if st is not None:
+        try:
+            value = st.secrets.get(name, "")
+            if value:
+                return str(value).strip()
+        except Exception:
+            pass  # sem arquivo de secrets local: segue para o ambiente
+    return os.environ.get(name, "").strip()
+
+
+def supabase_config():
+    """(url, key) do Supabase, ou None se os secrets não existirem."""
+    url = get_secret("SUPABASE_URL").rstrip("/")
+    key = get_secret("SUPABASE_KEY")
+    if url and key:
+        return url, key
+    return None
+
+
+def storage_label():
+    """Onde os dados estão, para mostrar na tela (sem segredos)."""
+    if supabase_config():
+        return "banco Supabase (nuvem)"
+    return f"arquivo local `{JSON_PATH}`"
+
+
+def _supabase_request(method, params=None, payload=None):
+    """Chama o PostgREST do Supabase. Erros viram RuntimeError limpo.
+
+    A chave vai só no cabeçalho, do servidor Streamlit para o Supabase;
+    ela nunca é enviada ao navegador de quem abre o painel.
+    """
+    url, key = supabase_config()
+    endpoint = f"{url}/rest/v1/portfolio_state"
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    if method == "POST":  # upsert na linha id=1
+        headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
+        params = {**(params or {}), "on_conflict": "id"}
+    try:
+        if requests is not None:
+            resp = requests.request(method, endpoint, params=params,
+                                    json=payload, headers=headers,
+                                    timeout=20)
+            status, text = resp.status_code, resp.text
+        else:  # fallback sem requests: urllib da biblioteca padrão
+            from urllib.parse import urlencode
+            from urllib.request import Request, urlopen
+            full = endpoint + ("?" + urlencode(params) if params else "")
+            body = json.dumps(payload).encode() if payload is not None else None
+            req = Request(full, data=body, headers=headers, method=method)
+            with urlopen(req, timeout=20) as resp:
+                status, text = resp.status, resp.read().decode()
+    except Exception as exc:  # rede fora, projeto pausado, DNS etc.
+        raise RuntimeError(
+            "Não consegui falar com o Supabase. Se o projeto gratuito "
+            "ficou ~1 semana sem uso, ele pode estar pausado: abra "
+            "supabase.com, entre no projeto e clique em 'Resume project'. "
+            f"Detalhe técnico: {type(exc).__name__}") from exc
+    if status >= 300:
+        raise RuntimeError(
+            f"Supabase respondeu HTTP {status} ao {method} em "
+            "portfolio_state. Confira se rodou o supabase_setup.sql e se "
+            "SUPABASE_URL/SUPABASE_KEY nos secrets estão corretos "
+            "(a chave é a service_role, em Settings > API).")
+    return json.loads(text) if text.strip() else None
+
+
+def supabase_load_raw():
+    """Estado bruto salvo no Supabase, ou None se a tabela está vazia."""
+    rows = _supabase_request("GET", params={"id": "eq.1", "select": "data"})
+    if not rows:
+        return None
+    data = rows[0].get("data")
+    return data if isinstance(data, dict) else None
+
+
+def supabase_save(data):
+    """Upsert do estado inteiro na linha id=1."""
+    _supabase_request("POST", payload={
+        "id": 1,
+        "data": data,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def _save_local(data, path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp.json")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    tmp.replace(path)  # escrita atômica: não corrompe se cair no meio
+
+
+def save_data(data, path=None):
+    """Salva no Supabase (se houver secrets) ou no portfolio.json.
+
+    `path` explícito força o arquivo local. Se o Supabase falhar, o
+    erro sobe (nada é gravado em outro lugar silenciosamente).
+    """
+    if path is None and supabase_config():
+        supabase_save(data)
+        return
+    _save_local(data, Path(path) if path else JSON_PATH)
+
+
+def _load_local(path):
+    if not path.exists():
+        data = seed_data()
+        _save_local(data, path)
+        return data
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    data = migrate_data(raw)
+    if data != raw:  # houve migração/normalização: backup antes de regravar
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.stem}_backup_{stamp}.json")
+        try:
+            shutil.copy2(path, backup)
+        except OSError:
+            pass
+        _save_local(data, path)
+    return data
+
+
+def load_data(path=None):
+    """Carrega os dados do Supabase ou do arquivo local.
+
+    Só cria o seed (Polygon + CHUMP) se ainda não houver nada salvo.
+    Migração idempotente intacta nos dois modos. Nunca sobrescreve
+    dados existentes com vazio; se o Supabase estiver inacessível,
+    levanta erro em vez de fingir que está tudo vazio.
+    """
+    if path is None and supabase_config():
+        raw = supabase_load_raw()
+        if raw is None:
+            data = seed_data()
+            supabase_save(data)
+            return data
+        data = migrate_data(raw)
+        if data != raw:
+            supabase_save(data)
+        return data
+    return _load_local(Path(path) if path else JSON_PATH)
+
+
+# ----------------------------------------------------------------------
+# Cálculos puros (testáveis sem Streamlit)
+# ----------------------------------------------------------------------
+
+def parse_date(value):
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, datetime):
+        return value.date()
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def position_age_days(position, movements=None, today=None):
+    today = today or date.today()
+    opened = parse_date(position.get("opened_at"))
+    if opened is None and movements:
+        dates = [parse_date(m.get("date")) for m in movements
+                 if m.get("position_id") == position.get("id")]
+        dates = [d for d in dates if d]
+        opened = min(dates) if dates else None
+    if opened is None:
+        return None
+    return max((today - opened).days, 1)
+
+
+def position_fees_total(position):
+    return _f(position.get("fees_accumulated")) + _f(position.get("fees_collected"))
+
+
+def position_patrimony(position):
+    """Principal atual + fees ainda na pool + fees já coletadas."""
+    return _f(position.get("current_value")) + position_fees_total(position)
+
+
+def position_net_result(position):
+    return position_patrimony(position) - _f(position.get("capital_invested"))
+
+
+def position_roi_pct(position):
+    capital = _f(position.get("capital_invested"))
+    if capital <= 0:
+        return None
+    return position_net_result(position) / capital * 100.0
+
+
+def in_range(position):
+    """True/False pelo preço atual vs faixa; fallback manual se faltar dado."""
+    price = position.get("current_price")
+    lo, hi = position.get("range_min"), position.get("range_max")
+    if price is not None and lo is not None and hi is not None:
+        return lo <= price <= hi
+    return bool(position.get("in_range_manual"))
+
+
+def range_distances_pct(position):
+    """Distância % do preço atual até sair da faixa (negativo = já fora)."""
+    price = position.get("current_price")
+    lo, hi = position.get("range_min"), position.get("range_max")
+    if not price or lo is None or hi is None or price <= 0:
+        return None, None
+    return (price - lo) / price * 100.0, (hi - price) / price * 100.0
+
+
+def fees_per_day(positions, movements=None, today=None):
+    """Estimativa de fees/dia: fees totais de cada posição ativa / idade."""
+    total = 0.0
+    for pos in positions:
+        if not pos.get("active", True):
+            continue
+        age = position_age_days(pos, movements, today)
+        if age:
+            total += position_fees_total(pos) / age
+    return total
+
+
+def collected_last_days(movements, days=30, today=None):
+    today = today or date.today()
+    since = today - timedelta(days=days)
+    total = 0.0
+    for mov in movements or []:
+        if mov.get("action") != "coleta":
+            continue
+        when = parse_date(mov.get("date"))
+        if when and since <= when <= today:
+            total += _f(mov.get("fees_usd"))
+    return total
+
+
+def capital_needed_for_goal(goal_usd_per_day, fees_day_usd, capital_usd):
+    """Capital necessário mantendo a mesma taxa de fees/capital atual."""
+    if fees_day_usd <= 0 or capital_usd <= 0 or goal_usd_per_day <= 0:
+        return None
+    rate = fees_day_usd / capital_usd
+    return goal_usd_per_day / rate
+
+
+def clmm_range_metrics(capital, price, range_min, range_max):
+    """Métricas de uma faixa CLMM para um capital e preço dados.
+
+    Retorna liquidez L (intensidade de coleta), composição em % do
+    token volátil (ex.: WETH) e do estável, e distâncias de saída.
+    Matemática padrão Uniswap V3:
+      x = L(1/sqrt(P) - 1/sqrt(Pb));  y = L(sqrt(P) - sqrt(Pa))
+    """
+    if capital <= 0 or price <= 0 or range_min <= 0 or range_max <= range_min:
+        return None
+    sp, sa, sb = math.sqrt(price), math.sqrt(range_min), math.sqrt(range_max)
+    if price <= range_min:
+        # 100% token volátil
+        denom = (1.0 / sa - 1.0 / sb) * price
+        volatile_share = 100.0
+    elif price >= range_max:
+        # 100% estável
+        denom = sb - sa
+        volatile_share = 0.0
+    else:
+        denom = 2.0 * sp - price / sb - sa
+        x_value = (1.0 / sp - 1.0 / sb) * price
+        volatile_share = x_value / denom * 100.0 if denom else 0.0
+    if denom <= 0:
+        return None
+    liquidity = capital / denom
+    return {
+        "liquidity": liquidity,
+        "volatile_pct": volatile_share,
+        "stable_pct": 100.0 - volatile_share,
+        "downside_pct": (1.0 - range_min / price) * 100.0,
+        "upside_pct": (range_max / price - 1.0) * 100.0,
+        "in_range": range_min <= price <= range_max,
+    }
+
+
+# ----------------------------------------------------------------------
+# BaniPool: normalização defensiva do JSON (schema pode variar)
+# ----------------------------------------------------------------------
+
+def _first(d, keys, default=None):
+    for key in keys:
+        if isinstance(d, dict) and d.get(key) not in (None, ""):
+            return d[key]
+    return default
+
+
+def _extract_pool_list(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("data", "items", "pools", "results", "result"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+            if isinstance(value, dict):
+                nested = _extract_pool_list(value)
+                if nested:
+                    return nested
+    return []
+
+
+def _pair_name(pool):
+    name = _first(pool, ["pair", "pool", "name", "symbol", "pairName", "pair_name"])
+    if name:
+        return str(name)
+    assets = pool.get("assets")  # schema real da BaniPool: assets[].symbol
+    if isinstance(assets, list) and assets:
+        symbols = [str(a.get("symbol") or "?") for a in assets
+                   if isinstance(a, dict)]
+        if symbols:
+            return "/".join(symbols)
+    t0 = _first(pool, ["token0", "tokenA", "baseToken", "token_a"])
+    t1 = _first(pool, ["token1", "tokenB", "quoteToken", "token_b"])
+    def sym(t):
+        if isinstance(t, dict):
+            return _first(t, ["symbol", "name", "ticker"], "")
+        return str(t or "")
+    s0, s1 = sym(t0), sym(t1)
+    if s0 or s1:
+        return f"{s0}/{s1}".strip("/")
+    return str(_first(pool, ["address", "id", "poolAddress"], "—"))
+
+
+def _apr_fraction(value):
+    """Normaliza APR: aceita fração (0.335) ou percentual (33.5)."""
+    apr = _f(value, None) if value not in (None, "") else None
+    if apr is None:
+        return None
+    if apr > 10:  # certamente percentual (APR > 1000% como fração é implausível)
+        apr = apr / 100.0
+    return apr
+
+
+def _is_evm_address(value):
+    return bool(re.fullmatch(r"0x[0-9a-fA-F]{40}", str(value or "")))
+
+
+def _is_evm_pool_id(value):
+    return bool(re.fullmatch(r"0x[0-9a-fA-F]{64}", str(value or "")))
+
+
+def _is_solana_address(value):
+    return bool(re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}",
+                             str(value or "")))
+
+
+def banipool_dex_link(protocol, chain, address):
+    """Link direto p/ a pool na DEX, só com endereço vindo da API.
+
+    Padrões verificados em 2026-12-13 (inclusive nos links que a
+    própria BaniPool coloca nas páginas dela). Aerodrome não tem
+    deep link por pool confirmado: abre a página de liquidez.
+    Meteora DAMM v2 e PumpSwap: sem padrão confirmado, retorna None.
+    """
+    protocol = str(protocol or "").lower()
+    chain = str(chain or "").lower()
+    address = str(address or "")
+    if protocol == "orca" and _is_solana_address(address):
+        return f"https://www.orca.so/pools/{address}"
+    if protocol == "raydium-clmm" and _is_solana_address(address):
+        return ("https://raydium.io/clmm/create-position/"
+                f"?pool_id={address}")
+    if protocol == "meteora-dlmm" and _is_solana_address(address):
+        return f"https://app.meteora.ag/dlmm/{address}"
+    if protocol in ("uniswap-v2", "uniswap-v3", "uniswap-v4") \
+            and chain in UNISWAP_CHAIN_SLUGS \
+            and (_is_evm_address(address) or _is_evm_pool_id(address)):
+        return f"https://app.uniswap.org/explore/pools/{chain}/{address}"
+    return DEX_POOLS_PAGES.get(protocol)
+
+
+def banipool_source_link(pool, protocol, chain_ref, address, pair,
+                         fee_percent):
+    """Página da pool na BaniPool (fonte do dado).
+
+    Formato: /pools/{nativePoolKey}?chainId=&protocol=&pair=&fee=
+    (Solana sem chainId; EVM em minúsculas; Uniswap v4 usa
+    {poolManager}-{poolId}). Sem chave válida, retorna None.
+    """
+    from urllib.parse import quote
+
+    protocol = str(protocol or "").lower()
+    address = str(address or "")
+    if not protocol or not address:
+        return None
+    chain_id = None
+    ref = str(chain_ref or "")
+    if ref.startswith("eip155:"):
+        chain_id = ref.split(":", 1)[1]
+    if _is_evm_address(address) or _is_evm_pool_id(address):
+        key = address.lower()
+        if protocol == "uniswap-v4":
+            manager = UNISWAP_V4_POOL_MANAGERS.get(chain_id or "")
+            if not manager:
+                return None
+            key = f"{manager}-{key}"
+    elif _is_solana_address(address):
+        key = address
+    else:
+        return None
+    params = []
+    if chain_id:
+        params.append(f"chainId={chain_id}")
+    params.append(f"protocol={quote(protocol)}")
+    if pair:
+        params.append(f"pair={quote(str(pair).replace('/', '-'))}")
+    if fee_percent not in (None, ""):
+        params.append(f"fee={quote(str(fee_percent))}")
+    return f"https://banipool.com/pools/{key}?" + "&".join(params)
+
+
+def normalize_banipool(payload):
+    """Transforma a resposta da API numa lista de dicts padronizados."""
+    rows = []
+    for pool in _extract_pool_list(payload):
+        if not isinstance(pool, dict):
+            continue
+        tvl = _f(_first(pool, ["tvlUsd", "tvl", "tvl_usd",
+                               "liquidityUsd", "totalValueLocked"]), None)
+        volume = _f(_first(pool, ["volume24hUsd", "volume24h", "volume_24h",
+                                  "volume24H", "volume", "vol24h",
+                                  "volumeUsd24h"]), None)
+        if pool.get("feeAprPercent") not in (None, ""):
+            apr = _f(pool["feeAprPercent"], None)
+            apr = apr / 100.0 if apr is not None else None
+        else:
+            apr = _apr_fraction(_first(pool, ["feeApr", "fee_apr", "apr",
+                                              "feeAPR", "apr24h", "estimatedApr"]))
+        fee_tier = _first(pool, ["feeTierPercent", "fee_tier", "fee",
+                                 "feeRate", "fee_rate", "feeTier"])
+        if pool.get("feeTierPercent") not in (None, ""):
+            fee_tier = f"{pool['feeTierPercent']}%"
+        protocol = str(_first(pool, ["protocolSlug", "protocolId",
+                                     "protocol", "dex", "dexId",
+                                     "platform"], "—"))
+        chain = str(_first(pool, ["chainSlug", "chain", "network",
+                                  "chainId", "networkId"], "—"))
+        # Endereço real da pool (nativePoolKey no schema atual). O "id"
+        # da BaniPool é composto (protocolo-rede_endereço), não serve
+        # como endereço — só entra como último recurso se parecer um.
+        address = str(_first(pool, ["nativePoolKey", "address",
+                                    "poolAddress"], ""))
+        if not address:
+            raw_id = str(pool.get("id") or "")
+            tail = raw_id.rsplit("_", 1)[-1]
+            if _is_evm_address(tail) or _is_evm_pool_id(tail) \
+                    or _is_solana_address(tail):
+                address = tail
+        pair = _pair_name(pool)
+        rows.append({
+            "pool": pair,
+            "protocol": protocol,
+            "chain": chain,
+            "fee_tier": fee_tier,
+            "tvl_usd": tvl,
+            "volume_24h_usd": volume,
+            "volume_tvl": (volume / tvl) if (volume is not None and tvl) else None,
+            "fee_apr": apr,
+            "fees_day_per_1000": (1000.0 * apr / 365.0) if apr is not None else None,
+            "address": address,
+            "dex_link": banipool_dex_link(protocol, chain, address),
+            "source_link": banipool_source_link(
+                pool, protocol, pool.get("chainRef"), address, pair,
+                pool.get("feeTierPercent")),
+        })
+    return rows
+
+
+def fetch_banipool(chain="todas", limit=100):
+    """Busca pools na API pública da BaniPool (sem chave para leitura).
+
+    Se BANIPOOL_API_KEY estiver definida, envia no header x-api-key.
+    Tenta com sort e, se a API recusar, repete sem parâmetros opcionais.
+    Levanta RuntimeError com mensagem amigável em caso de falha.
+    """
+    import requests  # import local: funções puras não dependem de requests
+
+    headers = {"Accept": "application/json", "User-Agent": "DeFiLiquidityManager/1.0"}
+    api_key = os.environ.get("BANIPOOL_API_KEY")
+    if api_key:
+        headers["x-api-key"] = api_key
+
+    attempts = []
+    base = {"limit": limit}
+    if chain and chain != "todas":
+        attempts.append({**base, "chain": chain, "sort": "feeApr"})
+        attempts.append({**base, "chain": chain})
+    attempts.append({**base, "sort": "feeApr"})
+    attempts.append(dict(base))
+    attempts.append({})
+
+    last_error = None
+    for params in attempts:
+        try:
+            resp = requests.get(BANIPOOL_API_URL, params=params,
+                                headers=headers, timeout=20)
+            if resp.status_code == 200:
+                return normalize_banipool(resp.json())
+            last_error = f"HTTP {resp.status_code}"
+            if resp.status_code in (401, 403, 429):
+                break  # repetir sem parâmetros não resolve
+        except Exception as exc:  # rede, JSON inválido etc.
+            last_error = str(exc)
+            break
+    raise RuntimeError(f"Não foi possível consultar a BaniPool ({last_error}).")
+
+
+def _cached_fetch(chain, limit):
+    return fetch_banipool(chain, limit)
+
+
+if st is not None:
+    _cached_fetch = st.cache_data(ttl=600, show_spinner=False)(_cached_fetch)
+
+
+# ----------------------------------------------------------------------
+# Radar Degen (GeckoTerminal): pools pequenas e APR extremo
+# ----------------------------------------------------------------------
+# A BaniPool indexa pools grandes, então o fee APR dela raramente passa
+# de ~40%. Pools pequenas (TVL de poucos milhares) podem mostrar APR de
+# milhares de % porque APR = volume x fee x 365 / TVL: TVL minúsculo
+# infla o número. O GeckoTerminal lista essas pools; aqui estimamos o
+# APR só quando o fee tier aparece no nome da pool (ex.: "WETH / USDG
+# 0.01%"). Fee dinâmica/hook (comum em Uniswap V4) não aparece no nome:
+# nesses casos o APR fica "desconhecido", nunca inventado.
+
+def parse_fee_pct_from_name(name):
+    """Extrai o fee tier (%) do nome da pool, ex.: 'PONS / WETH 0.3%' -> 0.3."""
+    if not name:
+        return None
+    matches = re.findall(r"(\d+(?:\.\d+)?)\s*%", str(name))
+    if not matches:
+        return None
+    fee = _f(matches[-1], None)
+    if fee is None or fee <= 0 or fee > 50:
+        return None
+    return fee
+
+
+def _pool_age_days(created_at, now=None):
+    if not created_at:
+        return None
+    try:
+        created = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    now = now or datetime.now(created.tzinfo)
+    return max((now - created).total_seconds() / 86400.0, 0.0)
+
+
+def normalize_geckoterminal(payload, network_slug):
+    """Padroniza a resposta do GeckoTerminal (JSON:API) em dicts simples."""
+    rows = []
+    for pool in _extract_pool_list(payload):
+        if not isinstance(pool, dict):
+            continue
+        attrs = pool.get("attributes") if isinstance(
+            pool.get("attributes"), dict) else pool
+        name = str(attrs.get("name") or "—")
+        tvl = _f(attrs.get("reserve_in_usd"), None)
+        volume = _f((attrs.get("volume_usd") or {}).get("h24"), None) \
+            if isinstance(attrs.get("volume_usd"), dict) else None
+        change = _f((attrs.get("price_change_percentage") or {}).get("h24"),
+                    None) if isinstance(
+                        attrs.get("price_change_percentage"), dict) else None
+        txns = None
+        tx = attrs.get("transactions")
+        if isinstance(tx, dict) and isinstance(tx.get("h24"), dict):
+            buys = _f(tx["h24"].get("buys"), 0) or 0
+            sells = _f(tx["h24"].get("sells"), 0) or 0
+            txns = int(buys + sells)
+        dex = "—"
+        rel = pool.get("relationships")
+        if isinstance(rel, dict):
+            dex_data = (rel.get("dex") or {}).get("data") or {}
+            dex = str(dex_data.get("id") or "—")
+        address = str(attrs.get("address") or "")
+        fee_pct = parse_fee_pct_from_name(name)
+        fees_24h = (volume * fee_pct / 100.0) if (
+            volume is not None and fee_pct is not None) else None
+        apr_pct = (fees_24h * 365.0 / tvl * 100.0) if (
+            fees_24h is not None and tvl) else None
+        rows.append({
+            "pool": name,
+            "dex": dex,
+            "network": network_slug,
+            "address": address,
+            "fee_pct": fee_pct,
+            "tvl_usd": tvl,
+            "volume_24h_usd": volume,
+            "volume_tvl": (volume / tvl) if (volume is not None and tvl) else None,
+            "fees_24h_usd": fees_24h,
+            "fee_apr_pct": apr_pct,
+            "change_24h_pct": change,
+            "txns_24h": txns,
+            "age_days": _pool_age_days(attrs.get("pool_created_at")),
+            "created_at": attrs.get("pool_created_at"),
+            "link": (f"https://www.geckoterminal.com/{network_slug}"
+                     f"/pools/{address}") if address else "",
+        })
+    return rows
+
+
+def degen_metrics(row, aporte_usd):
+    """Anti-ilusão: o que o SEU aporte faria, já diluindo a pool.
+
+    APR ajustado = fees24h x 365 / (TVL + aporte)
+    fees/dia p/ você = fees24h x aporte / (TVL + aporte)
+    Supõe fatia proporcional do TVL (full-range); faixa concentrada
+    pode multiplicar a coleta enquanto estiver dentro do range, mas
+    também sai dele. Não desconta IL nem queda do token.
+    """
+    tvl = row.get("tvl_usd") or 0.0
+    fees = row.get("fees_24h_usd")
+    aporte = max(_f(aporte_usd, 0.0) or 0.0, 0.0)
+    total = tvl + aporte
+    if not total:
+        return {"share_pct": None, "apr_ajustado_pct": None,
+                "fees_day_aporte_usd": None}
+    return {
+        "share_pct": aporte / total * 100.0,
+        "apr_ajustado_pct": (fees * 365.0 / total * 100.0)
+        if fees is not None else None,
+        "fees_day_aporte_usd": (fees * aporte / total)
+        if fees is not None else None,
+    }
+
+
+def risk_tier(row):
+    """Selo de risco grosseiro por TVL/APR/idade/queda de 24h."""
+    tvl = row.get("tvl_usd") or 0.0
+    apr = row.get("fee_apr_pct") or 0.0
+    age = row.get("age_days")
+    change = row.get("change_24h_pct")
+    if (tvl < 10_000 or apr > 1000 or (age is not None and age < 1)
+            or (change is not None and change < -50)):
+        return "🔴 Extremo"
+    if tvl < 50_000 or apr > 300 or (age is not None and age < 7):
+        return "🟠 Alto"
+    return "🟡 Moderado"
+
+
+def fetch_geckoterminal(network_slug, source="trending_pools", pages=3):
+    """Busca pools no GeckoTerminal (público, sem chave; ~30 req/min)."""
+    import requests
+
+    headers = {"Accept": "application/json",
+               "User-Agent": "DeFiLiquidityManager/1.0"}
+    rows, seen, last_error = [], set(), None
+    for page in range(1, max(int(pages), 1) + 1):
+        url = f"{GECKO_API_BASE}/networks/{network_slug}/{source}"
+        try:
+            resp = requests.get(url, params={"page": page},
+                                headers=headers, timeout=20)
+            if resp.status_code != 200:
+                last_error = f"HTTP {resp.status_code}"
+                break
+            page_rows = normalize_geckoterminal(resp.json(), network_slug)
+        except Exception as exc:
+            last_error = str(exc)
+            break
+        if not page_rows:
+            break
+        for row in page_rows:
+            key = row["address"] or row["pool"]
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+    if not rows and last_error:
+        raise RuntimeError(
+            f"Não foi possível consultar o GeckoTerminal ({last_error}).")
+    return rows
+
+
+def _cached_fetch_gecko(network_slug, source, pages):
+    return fetch_geckoterminal(network_slug, source, pages)
+
+
+if st is not None:
+    _cached_fetch_gecko = st.cache_data(
+        ttl=300, show_spinner=False)(_cached_fetch_gecko)
+
+
+# ----------------------------------------------------------------------
+# Pares Correlacionados (DefiLlama Yields)
+# ----------------------------------------------------------------------
+# Camada entre a base segura e o degen: dois tokens que representam
+# quase o mesmo ativo (ETH/wstETH, SOL/JitoSOL, WBTC/cbBTC, ouro/ouro).
+# IL quase zero e faixa apertada funciona, mas o APY de fees costuma ser
+# baixo e o risco principal vira depeg/emissor, não o preço. LSTs
+# (wstETH, JitoSOL...) ainda rendem staking por dentro, além das fees —
+# esse rendimento NÃO entra no fees/dia calculado aqui.
+# Filtro: ilRisk="no", stablecoin=false, exposure="multi", redes do
+# usuário, TVL mínimo. Fora: mesmo token dos dois lados (AERO-AERO) e
+# vaults de token único disfarçados (ex.: GMX WBTC.B-WBTC.B).
+
+def _is_degenerate_pair(symbol):
+    """True se os dois lados do par são o mesmo token (AERO-AERO)."""
+    parts = [t.strip().upper() for t in str(symbol or "").split("-")
+             if t.strip()]
+    return len(parts) < 2 or len(set(parts)) < len(parts)
+
+
+def defillama_source_link(pool_id):
+    """Página da pool na DefiLlama Yields (fonte do dado)."""
+    pool_id = str(pool_id or "")
+    if re.fullmatch(r"[0-9a-fA-F-]{36}", pool_id):
+        return f"https://defillama.com/yields/pool/{pool_id}"
+    return None
+
+
+def defillama_dex_link(project, chain, pool_meta, underlying_tokens):
+    """Link p/ adicionar liquidez a partir dos dados da DefiLlama.
+
+    A DefiLlama NÃO traz o endereço da pool, só os tokens. Então:
+    - Uniswap v3: deep link de criar posição com os endereços dos
+      dois tokens + fee tier (poolMeta, ex.: "0.01%") + rede. Tokens
+      e fee identificam a pool existente sem depender do nome.
+    - Demais protocolos: página de pools/busca da DEX (busque pelo
+      endereço do token), ou None sem mapeamento confiável
+      (ex.: Fluid, Balancer, Uniswap v4 com hook desconhecido).
+    """
+    project = str(project or "").lower()
+    if project == "uniswap-v3":
+        tokens = [str(t) for t in (underlying_tokens or [])
+                  if _is_evm_address(t)]
+        fee_pct = parse_fee_pct_from_name(pool_meta)
+        chain_slug = {"Base": "base", "Arbitrum": "arbitrum",
+                      "Polygon": "polygon",
+                      "Robinhood Chain": "robinhood"}.get(str(chain))
+        tick_spacing = {100: 1, 500: 10, 3000: 60, 10000: 200}
+        if len(tokens) >= 2 and fee_pct is not None and chain_slug:
+            fee_amount = int(round(fee_pct * 10000))
+            if fee_amount in tick_spacing:
+                from urllib.parse import quote
+                fee_json = quote(
+                    '{"feeAmount":%d,"tickSpacing":%d,"isDynamic":false}'
+                    % (fee_amount, tick_spacing[fee_amount]), safe="")
+                return ("https://app.uniswap.org/positions/create"
+                        f"?currencyA={tokens[0]}&currencyB={tokens[1]}"
+                        f"&chain={chain_slug}&fee={fee_json}&step=1")
+        return None
+    return DEX_POOLS_PAGES.get(project)
+
+
+def normalize_defillama_correlated(payload, chains=None, min_tvl=100_000.0):
+    """Filtra/padroniza pools correlacionadas da DefiLlama Yields."""
+    chains = list(chains) if chains else list(CORRELATED_CHAINS)
+    pools = payload.get("data") if isinstance(payload, dict) else payload
+    rows = []
+    for pool in pools or []:
+        if not isinstance(pool, dict):
+            continue
+        if pool.get("ilRisk") != "no" or pool.get("stablecoin"):
+            continue
+        if pool.get("exposure") != "multi":
+            continue
+        chain = str(pool.get("chain") or "")
+        if chain not in chains:
+            continue
+        project = str(pool.get("project") or "")
+        if project in CORRELATED_EXCLUDE_PROJECTS:
+            continue
+        symbol = str(pool.get("symbol") or "")
+        if _is_degenerate_pair(symbol):
+            continue
+        tvl = _f(pool.get("tvlUsd"), None)
+        if tvl is None or tvl < (min_tvl or 0):
+            continue
+        apy_base = _f(pool.get("apyBase"), None)
+        apy_reward = _f(pool.get("apyReward"), None)
+        rows.append({
+            "pool": symbol.replace("-", "/"),
+            "chain": chain,
+            "project": project,
+            "tvl_usd": tvl,
+            "volume_1d_usd": _f(pool.get("volumeUsd1d"), None),
+            "volume_7d_usd": _f(pool.get("volumeUsd7d"), None),
+            "apy_base_pct": apy_base,
+            "apy_reward_pct": apy_reward,
+            "apy_total_pct": _f(pool.get("apy"), None),
+            "apy_base_7d_pct": _f(pool.get("apyBase7d"), None),
+            "outlier": bool(pool.get("outlier")),
+            "reward_dominates": bool(
+                apy_reward and apy_base is not None
+                and apy_reward > max(apy_base, 0.0)),
+            "pool_id": str(pool.get("pool") or ""),
+            "dex_link": defillama_dex_link(
+                project, chain, pool.get("poolMeta"),
+                pool.get("underlyingTokens")),
+            "source_link": defillama_source_link(pool.get("pool")),
+        })
+    return rows
+
+
+def correlated_metrics(row, aporte_brl, usd_brl=DEFAULT_USD_BRL):
+    """Fees/dia estimadas p/ o aporte (só APY base, sem incentivo).
+
+    fees/dia (R$) = aporte × apyBase/100/365. É foto anualizada: supõe
+    manter o ritmo e ficar dentro da faixa; não inclui staking embutido
+    de LST, IL residual, depeg nem custos de entrada/saída.
+    """
+    aporte = max(_f(aporte_brl, 0.0) or 0.0, 0.0)
+    rate = _f(usd_brl, DEFAULT_USD_BRL) or DEFAULT_USD_BRL
+    aporte_usd = aporte / rate if rate else 0.0
+    tvl = row.get("tvl_usd") or 0.0
+    apy_base = row.get("apy_base_pct")
+    fees_day_brl = (aporte * apy_base / 100.0 / 365.0
+                    if apy_base is not None else None)
+    return {
+        "fees_day_brl": fees_day_brl,
+        "share_pct": (aporte_usd / (tvl + aporte_usd) * 100.0
+                      if tvl + aporte_usd else None),
+        "capital_for_1_brl_day": (36500.0 / apy_base
+                                  if apy_base and apy_base > 0 else None),
+    }
+
+
+def fetch_defillama_correlated(chains=None, min_tvl=100_000.0):
+    """Busca pares correlacionados na DefiLlama Yields (público, sem chave)."""
+    import requests
+
+    headers = {"Accept": "application/json",
+               "User-Agent": "DeFiLiquidityManager/1.0"}
+    try:
+        resp = requests.get(DEFILLAMA_YIELDS_URL, headers=headers,
+                            timeout=30)
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        return normalize_defillama_correlated(resp.json(), chains, min_tvl)
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"Não foi possível consultar a DefiLlama ({exc}).") from exc
+
+
+def _cached_fetch_defillama(chains_key, min_tvl):
+    chains = list(chains_key) if chains_key else None
+    return fetch_defillama_correlated(chains, min_tvl)
+
+
+if st is not None:
+    _cached_fetch_defillama = st.cache_data(
+        ttl=600, show_spinner=False)(_cached_fetch_defillama)
+
+
+# ----------------------------------------------------------------------
+# Formatação
+# ----------------------------------------------------------------------
+
+def fmt_usd(value):
+    if value is None:
+        return "—"
+    sign = "-" if value < 0 else ""
+    return f"{sign}US$ {abs(value):,.2f}"
+
+
+def fmt_brl(value):
+    if value is None:
+        return "—"
+    sign = "-" if value < 0 else ""
+    return f"{sign}R$ {abs(value):,.2f}"
+
+
+def fmt_pct(value, digits=1):
+    if value is None:
+        return "—"
+    return f"{value:.{digits}f}%"
+
+
+def fmt_big_pct(value):
+    """Percentual com separador de milhar (APR degen passa de 10.000%)."""
+    if value is None:
+        return "—"
+    return f"{value:,.0f}%" if abs(value) >= 100 else f"{value:,.1f}%"
+
+
+def fmt_age(days):
+    if days is None:
+        return "—"
+    if days < 1:
+        return f"{days * 24:.0f}h"
+    if days < 90:
+        return f"{days:.0f}d"
+    return f"{days / 30.44:.0f} meses"
+
+
+def position_label(pos):
+    return (f"{pos.get('protocol') or '—'} · {pos.get('pool') or '—'} "
+            f"({pos.get('network') or '—'}) · #{str(pos.get('id'))[:8]}")
+
+
+# ----------------------------------------------------------------------
+# Interface Streamlit
+# ----------------------------------------------------------------------
+
+def _check_password():
+    """Senha via secret DASHBOARD_PASSWORD (st.secrets ou ambiente)."""
+    expected = get_secret("DASHBOARD_PASSWORD")
+    if not expected:
+        st.warning("⚠️ Painel sem senha. Qualquer pessoa com o link pode "
+                   "abrir. Defina o secret DASHBOARD_PASSWORD (no Streamlit "
+                   "Cloud: Settings > Secrets) para proteger.")
+        return True
+    if st.session_state.get("authenticated"):
+        return True
+    st.title("🔒 DeFi Liquidity Manager")
+    typed = st.text_input("Senha do painel", type="password")
+    if st.button("Entrar"):
+        if hmac.compare_digest(
+                hashlib.sha256(typed.encode()).hexdigest(),
+                hashlib.sha256(expected.encode()).hexdigest()):
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Senha incorreta.")
+    return False
+
+
+def _position_form_fields(prefix, pos=None):
+    pos = pos or {}
+    c1, c2, c3 = st.columns(3)
+    network = c1.selectbox(
+        "Rede", NETWORKS,
+        index=NETWORKS.index(pos["network"]) if pos.get("network") in NETWORKS else 0,
+        key=f"{prefix}_network")
+    protocol = c2.text_input("Protocolo (ex.: Uniswap V3, Raydium)",
+                             value=pos.get("protocol", ""), key=f"{prefix}_protocol")
+    pool = c3.text_input("Par (ex.: WETH/USDT0)", value=pos.get("pool", ""),
+                         key=f"{prefix}_pool")
+    c1, c2, c3 = st.columns(3)
+    ptype = c1.selectbox("Tipo", ["CLMM", "AMM"],
+                         index=0 if pos.get("type", "CLMM") == "CLMM" else 1,
+                         key=f"{prefix}_type")
+    fee_tier = c2.number_input("Fee tier (%)", min_value=0.0, step=0.01,
+                               value=float(pos.get("fee_tier") or 0.0),
+                               key=f"{prefix}_fee_tier")
+    opened = c3.date_input("Data de abertura",
+                           value=parse_date(pos.get("opened_at")) or date.today(),
+                           key=f"{prefix}_opened")
+    c1, c2, c3 = st.columns(3)
+    capital = c1.number_input("Capital investido (US$)", min_value=0.0, step=10.0,
+                              value=float(pos.get("capital_invested") or 0.0),
+                              key=f"{prefix}_capital")
+    current_value = c2.number_input("Valor atual do principal (US$)", min_value=0.0,
+                                    step=1.0, value=float(pos.get("current_value") or 0.0),
+                                    key=f"{prefix}_value")
+    active = c3.checkbox("Posição ativa", value=bool(pos.get("active", True)),
+                         key=f"{prefix}_active")
+    c1, c2 = st.columns(2)
+    fees_acc = c1.number_input("Fees acumuladas na pool (US$)", min_value=0.0, step=0.1,
+                               value=float(pos.get("fees_accumulated") or 0.0),
+                               key=f"{prefix}_fees_acc")
+    fees_col = c2.number_input("Fees já coletadas (US$)", min_value=0.0, step=0.1,
+                               value=float(pos.get("fees_collected") or 0.0),
+                               key=f"{prefix}_fees_col")
+    c1, c2, c3 = st.columns(3)
+    range_min = c1.number_input("Faixa mínima (preço)", min_value=0.0, step=1.0,
+                                value=float(pos.get("range_min") or 0.0),
+                                key=f"{prefix}_range_min")
+    range_max = c2.number_input("Faixa máxima (preço)", min_value=0.0, step=1.0,
+                                value=float(pos.get("range_max") or 0.0),
+                                key=f"{prefix}_range_max")
+    current_price = c3.number_input("Preço atual", min_value=0.0, step=1.0,
+                                    value=float(pos.get("current_price") or 0.0),
+                                    key=f"{prefix}_price")
+    in_manual = st.checkbox("Dentro da faixa (manual, se não informar preços)",
+                            value=bool(pos.get("in_range_manual", False)),
+                            key=f"{prefix}_in_manual")
+    wallet = st.text_input("Endereço público da carteira (opcional, só leitura)",
+                           value=pos.get("wallet_address", ""), key=f"{prefix}_wallet")
+    notes = st.text_area("Observações", value=pos.get("notes", ""), key=f"{prefix}_notes")
+    return {
+        "network": network, "protocol": protocol.strip(), "pool": pool.strip(),
+        "type": ptype, "fee_tier": fee_tier or None,
+        "opened_at": opened.isoformat(), "capital_invested": capital,
+        "current_value": current_value, "active": active,
+        "fees_accumulated": fees_acc, "fees_collected": fees_col,
+        "range_min": range_min or None, "range_max": range_max or None,
+        "current_price": current_price or None, "in_range_manual": in_manual,
+        "wallet_address": wallet.strip(), "notes": notes.strip(),
+    }
+
+
+def tab_meta(data):
+    positions = [p for p in data["positions"] if p.get("active", True)]
+    movements = data["movements"]
+    settings = data["settings"]
+    usd_brl = settings["usd_brl"]
+    goal_brl = settings["goal_brl_per_day"]
+
+    total_capital = sum(_f(p["capital_invested"]) for p in positions)
+    total_patrimony = sum(position_patrimony(p) for p in positions)
+    total_fees = sum(position_fees_total(p) for p in positions)
+    net = total_patrimony - total_capital
+    per_day_usd = fees_per_day(positions, movements)
+    per_day_brl = per_day_usd * usd_brl
+    progress = (per_day_brl / goal_brl * 100.0) if goal_brl > 0 else 0.0
+    needed = capital_needed_for_goal(goal_brl / usd_brl if usd_brl else 0,
+                                     per_day_usd, total_capital)
+    in_count = sum(1 for p in positions if in_range(p))
+    collected_30d = collected_last_days(movements, 30)
+
+    st.subheader("🎯 Meta de coleta de taxas")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Fees/dia (estimativa)", fmt_brl(per_day_brl),
+              delta=f"{fmt_usd(per_day_usd)}/dia")
+    c2.metric("Meta", f"{fmt_brl(goal_brl)}/dia",
+              delta=f"{progress:.0f}% da meta")
+    c3.metric("Capital p/ meta no ritmo atual",
+              fmt_brl(needed * usd_brl) if needed else "—",
+              delta=fmt_usd(needed) if needed else "sem fees ainda")
+    c4.metric("Coletado últimos 30 dias", fmt_usd(collected_30d))
+    st.progress(min(progress / 100.0, 1.0),
+                text=f"Progresso rumo a {fmt_brl(goal_brl)}/dia: {progress:.1f}%")
+    st.caption("Fees/dia = (fees acumuladas + coletadas) de cada posição ativa "
+               "divididas pela idade da posição. É média histórica, não garantia: "
+               "fora da faixa a coleta para, e volume/APR variam.")
+
+    st.subheader("🪜 Escada de metas (R$/dia em taxas)")
+    ladder = []
+    for goal in GOAL_LADDER_BRL:
+        need_usd = capital_needed_for_goal(
+            goal / usd_brl if usd_brl else 0, per_day_usd, total_capital)
+        ladder.append({
+            "Meta": f"{fmt_brl(goal)}/dia",
+            "Progresso": fmt_pct(per_day_brl / goal * 100.0 if goal else None),
+            "Faltam": fmt_brl(max(goal - per_day_brl, 0.0)) + "/dia",
+            "Capital necessário no ritmo atual": (
+                fmt_brl(need_usd * usd_brl) if need_usd else "—"),
+            "Status": "✅ atingida" if per_day_brl >= goal else "em construção",
+        })
+    if pd is not None:
+        st.dataframe(pd.DataFrame(ladder), width="stretch", hide_index=True)
+    else:
+        st.table(ladder)
+    st.caption("A ideia da escada: consolidar cada degrau antes de subir, "
+               "diversificando por faixa de risco — base segura (pools grandes), "
+               "moderada/agressiva e um capital degen separado, que pode perder, "
+               "para pools extremas. Capital necessário supõe o mesmo ritmo de "
+               "fees por real investido; pools de APR maior pedem menos capital, "
+               "mas com risco muito maior de IL e de queda do token.")
+
+    st.subheader("Resumo do portfólio")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Capital em pools", fmt_usd(total_capital))
+    c2.metric("Fees (acumuladas + coletadas)", fmt_usd(total_fees))
+    # Patrimônio = principal atual + TODAS as fees (corrige o card antigo,
+    # que mostrava só o principal com delta de sinal confuso).
+    c3.metric("Patrimônio atual", fmt_usd(total_patrimony),
+              delta=f"{fmt_usd(net)} vs capital")
+    c4.metric("Posições na faixa", f"{in_count} / {len(positions)}")
+
+    with st.expander("⚙️ Ajustar meta e câmbio"):
+        with st.form("settings_form"):
+            c1, c2 = st.columns(2)
+            new_goal = c1.number_input("Meta (R$/dia)", min_value=0.01, step=0.5,
+                                       value=float(goal_brl))
+            new_rate = c2.number_input("USD/BRL", min_value=0.01, step=0.01,
+                                       value=float(usd_brl))
+            if st.form_submit_button("Salvar"):
+                data["settings"] = {"goal_brl_per_day": new_goal, "usd_brl": new_rate}
+                save_data(data)
+                st.success("Configurações salvas.")
+                st.rerun()
+
+
+def tab_positions(data):
+    positions = data["positions"]
+    if positions:
+        rows = []
+        for pos in positions:
+            down, up = range_distances_pct(pos)
+            age = position_age_days(pos, data["movements"])
+            fees_day = (position_fees_total(pos) / age) if age else None
+            rows.append({
+                "Rede": pos["network"], "Protocolo": pos["protocol"],
+                "Par": pos["pool"], "Tipo": pos["type"],
+                "Fee tier": fmt_pct(pos["fee_tier"], 2) if pos["fee_tier"] else "—",
+                "Capital": fmt_usd(pos["capital_invested"]),
+                "Principal atual": fmt_usd(pos["current_value"]),
+                "Fees acum.": fmt_usd(pos["fees_accumulated"]),
+                "Fees colet.": fmt_usd(pos["fees_collected"]),
+                "Patrimônio": fmt_usd(position_patrimony(pos)),
+                "Resultado": fmt_usd(position_net_result(pos)),
+                "ROI": fmt_pct(position_roi_pct(pos), 2),
+                "Fees/dia": fmt_usd(fees_day) if fees_day is not None else "—",
+                "Faixa": (f"{pos['range_min']:,.2f} – {pos['range_max']:,.2f}"
+                          if pos["range_min"] and pos["range_max"] else "—"),
+                "Preço atual": f"{pos['current_price']:,.2f}" if pos["current_price"] else "—",
+                "Dist. piso": fmt_pct(down), "Dist. teto": fmt_pct(up),
+                "Na faixa?": "✅ Sim" if in_range(pos) else "❌ Fora",
+                "Ativa": "Sim" if pos.get("active", True) else "Não",
+            })
+        if pd is not None:
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        else:
+            st.table(rows)
+        st.caption("Atualize preço atual e valores na edição abaixo para manter "
+                   "distância da faixa e fees/dia confiáveis.")
+    else:
+        st.info("Nenhuma posição cadastrada ainda.")
+
+    with st.expander("➕ Adicionar nova posição"):
+        with st.form("add_position_form"):
+            fields = _position_form_fields("add")
+            if st.form_submit_button("Salvar posição"):
+                if fields["protocol"] and fields["pool"]:
+                    data["positions"].append(normalize_position(
+                        {"id": _new_id(), **fields}))
+                    save_data(data)
+                    st.success("Posição adicionada.")
+                    st.rerun()
+                else:
+                    st.error("Preencha protocolo e par.")
+
+    if positions:
+        st.subheader("✏️ Editar / excluir posição")
+        # Seleção por ID (rótulo só para exibição): corrige o bug antigo de
+        # duas posições com mesmo protocolo+par editarem a linha errada.
+        labels = {pos["id"]: position_label(pos) for pos in positions}
+        selected_id = st.selectbox("Posição", list(labels.keys()),
+                                   format_func=lambda pid: labels[pid])
+        selected = next(p for p in positions if p["id"] == selected_id)
+        with st.form("edit_position_form"):
+            fields = _position_form_fields(f"edit_{selected_id[:8]}", selected)
+            confirm_delete = st.checkbox("Confirmo a exclusão desta posição")
+            c1, c2 = st.columns(2)
+            update = c1.form_submit_button("💾 Atualizar")
+            delete = c2.form_submit_button("🗑️ Excluir")
+            if update:
+                selected.update(fields)
+                save_data(data)
+                st.success("Posição atualizada.")
+                st.rerun()
+            if delete:
+                if confirm_delete:
+                    data["positions"] = [p for p in positions if p["id"] != selected_id]
+                    save_data(data)
+                    st.warning("Posição excluída (movimentações foram mantidas).")
+                    st.rerun()
+                else:
+                    st.error("Marque a confirmação para excluir.")
+
+
+def tab_movements(data):
+    positions = data["positions"]
+    labels = {p["id"]: position_label(p) for p in positions}
+    movements = sorted(data["movements"], key=lambda m: m.get("date") or "",
+                       reverse=True)
+
+    total_collected = sum(_f(m["fees_usd"]) for m in movements
+                          if m["action"] == "coleta")
+    total_gas = sum(_f(m["gas_usd"]) for m in movements)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Fees coletadas (movimentações)", fmt_usd(total_collected))
+    c2.metric("Gas total registrado", fmt_usd(total_gas))
+    c3.metric("Movimentações", str(len(movements)))
+
+    if movements:
+        rows = [{
+            "Data": m["date"], "Posição": labels.get(m["position_id"], m["position_id"][:8]),
+            "Ação": m["action"], "Valor (US$)": fmt_usd(m["amount_usd"]),
+            "Fees (US$)": fmt_usd(m["fees_usd"]), "Gas (US$)": fmt_usd(m["gas_usd"]),
+            "Tx": (m["tx_hash"][:14] + "…") if len(m["tx_hash"]) > 14 else m["tx_hash"],
+            "Obs.": m["notes"],
+        } for m in movements]
+        if pd is not None:
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        else:
+            st.table(rows)
+
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=[
+            "id", "position_id", "position", "date", "action", "amount_usd",
+            "fees_usd", "gas_usd", "tx_hash", "notes"])
+        writer.writeheader()
+        for m in movements:
+            writer.writerow({**m, "position": labels.get(m["position_id"], "")})
+        st.download_button("⬇️ Exportar movimentações (CSV)",
+                           buffer.getvalue().encode("utf-8"),
+                           file_name="movimentacoes_pools.csv", mime="text/csv")
+    else:
+        st.info("Nenhuma movimentação registrada ainda.")
+
+    if not positions:
+        st.info("Cadastre uma posição antes de lançar movimentações.")
+        return
+    with st.expander("➕ Registrar movimentação", expanded=not movements):
+        with st.form("add_movement_form"):
+            position_id = st.selectbox("Posição", list(labels.keys()),
+                                       format_func=lambda pid: labels[pid])
+            c1, c2 = st.columns(2)
+            when = c1.date_input("Data", value=date.today())
+            action = c2.selectbox("Ação", ACTIONS)
+            c1, c2, c3 = st.columns(3)
+            amount = c1.number_input("Valor (US$)", min_value=0.0, step=1.0)
+            fees = c2.number_input("Fees (US$)", min_value=0.0, step=0.1)
+            gas = c3.number_input("Gas (US$)", min_value=0.0, step=0.01)
+            tx_hash = st.text_input("Hash/link da transação (opcional)")
+            notes = st.text_input("Observações")
+            sync = st.checkbox(
+                "Atualizar a posição (coleta soma em fees coletadas e abate das "
+                "acumuladas; abertura/aumento soma no capital; retirada abate)",
+                value=True)
+            if st.form_submit_button("Salvar movimentação"):
+                data["movements"].append(normalize_movement({
+                    "id": _new_id(), "position_id": position_id,
+                    "date": when.isoformat(), "action": action,
+                    "amount_usd": amount, "fees_usd": fees, "gas_usd": gas,
+                    "tx_hash": tx_hash.strip(), "notes": notes.strip(),
+                }))
+                if sync:
+                    pos = next(p for p in positions if p["id"] == position_id)
+                    if action == "coleta":
+                        pos["fees_collected"] = _f(pos["fees_collected"]) + fees
+                        pos["fees_accumulated"] = max(
+                            0.0, _f(pos["fees_accumulated"]) - fees)
+                    elif action in ("abertura", "aumento"):
+                        pos["capital_invested"] = _f(pos["capital_invested"]) + amount
+                    elif action == "retirada":
+                        pos["capital_invested"] = max(
+                            0.0, _f(pos["capital_invested"]) - amount)
+                    elif action == "fechamento":
+                        pos["active"] = False
+                save_data(data)
+                st.success("Movimentação registrada.")
+                st.rerun()
+
+
+RISK_PRESETS = {
+    "🟢 Base segura": {
+        "desc": "Pools grandes e líquidas (BaniPool, TVL ≥ US$ 1 mi). APR "
+                "modesto, menor risco de token/liquidez. É o alicerce da meta.",
+        "base_min_tvl": 1_000_000.0, "base_min_apr": 0.0,
+        "dg_min_tvl": 100_000.0, "dg_min_vol": 100_000.0, "dg_min_apr": 0.0,
+    },
+    "🟡 Moderada": {
+        "desc": "Pools médias (TVL ≥ US$ 100 mil na base; radar a partir de "
+                "US$ 50 mil). Mais APR, mais IL e mais atenção à faixa.",
+        "base_min_tvl": 100_000.0, "base_min_apr": 0.0,
+        "dg_min_tvl": 50_000.0, "dg_min_vol": 50_000.0, "dg_min_apr": 0.0,
+    },
+    "🟠 Agressiva": {
+        "desc": "Pools menores e voláteis (radar a partir de US$ 10 mil de "
+                "TVL). APR alto, rebalanceamento frequente, IL relevante.",
+        "base_min_tvl": 50_000.0, "base_min_apr": 0.0,
+        "dg_min_tvl": 10_000.0, "dg_min_vol": 10_000.0, "dg_min_apr": 0.0,
+    },
+    "🔴 Degen (capital separado)": {
+        "desc": "Pools minúsculas com APR de milhares de % (TVL a partir de "
+                "US$ 1 mil). Só com capital separado que você pode perder "
+                "inteiro: token pode cair 70–100% em horas.",
+        "base_min_tvl": 50_000.0, "base_min_apr": 0.0,
+        "dg_min_tvl": 1_000.0, "dg_min_vol": 0.0, "dg_min_apr": 0.0,
+    },
+}
+
+
+def _apply_risk_preset():
+    preset = RISK_PRESETS.get(st.session_state.get("risk_preset"), {})
+    for key in ("base_min_tvl", "base_min_apr",
+                "dg_min_tvl", "dg_min_vol", "dg_min_apr"):
+        if key in preset:
+            st.session_state[key] = preset[key]
+
+
+def _opp_defaults():
+    defaults = {
+        "risk_preset": "🔴 Degen (capital separado)",
+        "base_chain": "todas", "base_sort": "Fee APR", "base_aporte_brl": 100.0,
+        "dg_network": "Robinhood Chain", "dg_source": "Em alta (trending)",
+        "dg_pages": 3, "dg_min_txns": 0, "dg_exclude_dd": True,
+        "dg_aporte": 100.0, "dg_sort": "Fees/dia p/ seu aporte",
+        "corr_chain": "todas", "corr_min_tvl": 100_000.0,
+        "corr_aporte_brl": 100.0, "corr_sort": "Fees/dia p/ seu aporte",
+    }
+    defaults.update({k: v for k, v in
+                     RISK_PRESETS[defaults["risk_preset"]].items()
+                     if k != "desc"})
+    for key, value in defaults.items():
+        st.session_state.setdefault(key, value)
+
+
+def _tab_opp_base():
+    st.caption("Pools grandes indexadas pela BaniPool — por isso o fee APR "
+               "aqui raramente passa de ~40%: TVL alto dilui o rendimento. "
+               "APR de 24h projetado para um ano, sem descontar IL/custos. "
+               "Use como filtro e confirme na DEX antes de movimentar.")
+    c1, c2, c3, c4 = st.columns(4)
+    chain = c1.selectbox("Rede", BANIPOOL_CHAINS, key="base_chain")
+    min_tvl = c2.number_input("TVL mínimo (US$)", min_value=0.0,
+                              step=10000.0, key="base_min_tvl")
+    min_apr_pct = c3.number_input("Fee APR mínimo (%)", min_value=0.0,
+                                  step=1.0, key="base_min_apr")
+    aporte_brl = c4.number_input("Seu aporte planejado (R$)",
+                                 min_value=0.0, step=10.0,
+                                 key="base_aporte_brl")
+    sort_by = st.selectbox(
+        "Ordenar por",
+        ["Fee APR", "Fees/dia p/ seu aporte", "Volume/TVL", "Volume 24h"],
+        key="base_sort")
+    if st.button("🔄 Atualizar BaniPool (cache de 10 min)"):
+        _cached_fetch.clear()
+
+    try:
+        with st.spinner("Consultando a BaniPool..."):
+            rows = _cached_fetch(chain, 100)
+    except Exception as exc:
+        st.error(str(exc))
+        st.markdown("Você pode consultar manualmente em "
+                    "[banipool.com/pools](https://banipool.com/pools).")
+        return
+
+    if chain != "todas":
+        rows = [r for r in rows
+                if chain in str(r["chain"]).lower()] or rows
+    rows = [r for r in rows
+            if (r["tvl_usd"] or 0) >= min_tvl
+            and (r["fee_apr"] or 0) * 100.0 >= min_apr_pct]
+    # Traduz o APR para o tamanho do Tiago: fees/dia em R$ para o aporte
+    # digitado (não mais "por US$ 1.000", que confundia a leitura).
+    # fees/dia = aporte x fee APR / 365; capital p/ R$ 1/dia = 365 / APR.
+    for r in rows:
+        apr = r.get("fee_apr")
+        r["fees_day_brl"] = (aporte_brl * apr / 365.0
+                             if apr is not None else None)
+        r["capital_for_1_brl_day"] = (365.0 / apr
+                                      if apr and apr > 0 else None)
+    key = {"Fee APR": "fee_apr",
+           "Fees/dia p/ seu aporte": "fees_day_brl",
+           "Volume/TVL": "volume_tvl",
+           "Volume 24h": "volume_24h_usd"}[sort_by]
+    rows.sort(key=lambda r: (r[key] is not None, r[key] or 0), reverse=True)
+
+    if not rows:
+        st.info("Nenhuma pool passou nos filtros (ou a API retornou vazia). "
+                "Tente reduzir o TVL mínimo ou trocar a rede.")
+        return
+    display = [{
+        "Pool": r["pool"], "Protocolo": r["protocol"], "Rede": r["chain"],
+        "Fee tier": r["fee_tier"] if r["fee_tier"] not in (None, "") else "—",
+        "TVL": fmt_usd(r["tvl_usd"]),
+        "Volume 24h": fmt_usd(r["volume_24h_usd"]),
+        "Vol/TVL": f"{r['volume_tvl']:.2f}x" if r["volume_tvl"] is not None else "—",
+        "Fee APR": fmt_pct(r["fee_apr"] * 100.0) if r["fee_apr"] is not None else "—",
+        "Fees/dia p/ seu aporte": (f"R$ {r['fees_day_brl']:,.4f}"
+                                   if r["fees_day_brl"] is not None else "—"),
+        "Capital p/ R$ 1/dia": fmt_brl(r["capital_for_1_brl_day"]),
+        "Adicionar liquidez": r.get("dex_link"),
+        "Fonte dos dados": r.get("source_link"),
+    } for r in rows]
+    if pd is not None:
+        st.dataframe(
+            pd.DataFrame(display), width="stretch", hide_index=True,
+            column_config={
+                "Adicionar liquidez": st.column_config.LinkColumn(
+                    "Adicionar liquidez", display_text="Abrir pool ↗"),
+                "Fonte dos dados": st.column_config.LinkColumn(
+                    "Fonte dos dados", display_text="Ver fonte ↗"),
+            })
+    else:
+        st.table(display)
+    st.caption("Como ler: **Fees/dia p/ seu aporte** = aporte em R$ × "
+               "fee APR ÷ 365 (ex.: R$ 100 a 38,7% ≈ R$ 0,1060/dia) e "
+               "**Capital p/ R$ 1/dia** = 365 ÷ fee APR. Supõe manter o "
+               "APR de 24h e ficar dentro da faixa o tempo todo — "
+               "cenário otimista, antes de "
+               "IL e custos. **Adicionar liquidez** abre a pool na DEX "
+               "(Aerodrome abre a página de liquidez p/ buscar a pool; "
+               "célula vazia = sem link direto confiável). **Fonte dos "
+               "dados** abre a página da pool na BaniPool. Antes de "
+               "conectar a carteira ou assinar, confira rede, par, fee "
+               "tier e endereço — link é conveniência, não recomendação.")
+
+
+def _tab_opp_degen():
+    st.warning(
+        "⚠️ **Radar Degen:** APR de milhares de % é aritmética de TVL "
+        "minúsculo (volume × fee × 365 ÷ TVL), anualizando só 24h. O token "
+        "pode cair 70–100%, a liquidez de saída pode sumir, o volume pode "
+        "ser wash/bot e fee dinâmica/hook de Uniswap V4 pode mudar a regra "
+        "do jogo. Use só capital separado que pode perder inteiro e "
+        "confirme contrato, holders e liquidez antes de entrar.")
+    c1, c2, c3, c4 = st.columns(4)
+    network_label = c1.selectbox("Rede", list(GECKO_NETWORKS),
+                                 key="dg_network")
+    source_label = c2.selectbox("Fonte", list(GECKO_SOURCES), key="dg_source")
+    pages = c3.slider("Páginas (20 pools/página)", 1, 5, key="dg_pages")
+    aporte = c4.number_input("Seu aporte planejado (US$)", min_value=0.0,
+                             step=10.0, key="dg_aporte")
+    c1, c2, c3, c4 = st.columns(4)
+    min_tvl = c1.number_input("TVL mínimo (US$)", min_value=0.0, step=500.0,
+                              key="dg_min_tvl")
+    min_vol = c2.number_input("Volume 24h mínimo (US$)", min_value=0.0,
+                              step=1000.0, key="dg_min_vol")
+    min_apr = c3.number_input("APR estimado mínimo (%)", min_value=0.0,
+                              step=100.0, key="dg_min_apr")
+    min_txns = c4.number_input("Transações 24h mínimas", min_value=0,
+                               step=10, key="dg_min_txns")
+    c1, c2 = st.columns(2)
+    exclude_dd = c1.checkbox(
+        "Excluir queda de 24h abaixo de -70% (como no seu print)",
+        key="dg_exclude_dd")
+    sort_by = c2.selectbox(
+        "Ordenar por",
+        ["Fees/dia p/ seu aporte", "APR ajustado ao aporte", "APR bruto",
+         "Volume/TVL", "TVL"],
+        key="dg_sort")
+    if st.button("🔄 Atualizar GeckoTerminal (cache de 5 min)"):
+        _cached_fetch_gecko.clear()
+
+    slug = GECKO_NETWORKS[network_label]
+    try:
+        with st.spinner("Consultando o GeckoTerminal..."):
+            rows = _cached_fetch_gecko(slug, GECKO_SOURCES[source_label],
+                                       int(pages))
+    except Exception as exc:
+        st.error(str(exc))
+        st.markdown("Consulta manual: "
+                    f"[geckoterminal.com/{slug}/pools]"
+                    f"(https://www.geckoterminal.com/{slug}/pools).")
+        return
+
+    enriched = []
+    for row in rows:
+        if (row["tvl_usd"] or 0) < min_tvl:
+            continue
+        if (row["volume_24h_usd"] or 0) < min_vol:
+            continue
+        if min_apr > 0 and (row["fee_apr_pct"] is None
+                            or row["fee_apr_pct"] < min_apr):
+            continue
+        if (row["txns_24h"] or 0) < min_txns:
+            continue
+        if exclude_dd and row["change_24h_pct"] is not None \
+                and row["change_24h_pct"] < -70:
+            continue
+        enriched.append({**row, **degen_metrics(row, aporte),
+                         "risco": risk_tier(row)})
+
+    sort_keys = {
+        "Fees/dia p/ seu aporte": "fees_day_aporte_usd",
+        "APR ajustado ao aporte": "apr_ajustado_pct",
+        "APR bruto": "fee_apr_pct",
+        "Volume/TVL": "volume_tvl",
+        "TVL": "tvl_usd",
+    }
+    key = sort_keys[sort_by]
+    enriched.sort(key=lambda r: (r.get(key) is not None, r.get(key) or 0),
+                  reverse=True)
+
+    if not enriched:
+        st.info("Nenhuma pool passou nos filtros. Tente mais páginas, outra "
+                "fonte (Em alta/Maior volume/Novas) ou filtros menores.")
+        return
+
+    display = [{
+        "Risco": r["risco"],
+        "Pool": r["pool"],
+        "DEX": r["dex"],
+        "Fee tier": fmt_pct(r["fee_pct"], 3) if r["fee_pct"] is not None
+                    else "dinâmica/?",
+        "APR 24h bruto": fmt_big_pct(r["fee_apr_pct"]),
+        "APR ajustado ao aporte": fmt_big_pct(r["apr_ajustado_pct"]),
+        "Fees/dia p/ seu aporte": fmt_usd(r["fees_day_aporte_usd"]),
+        "% da pool seria sua": fmt_pct(r["share_pct"], 2),
+        "TVL": fmt_usd(r["tvl_usd"]),
+        "Volume 24h": fmt_usd(r["volume_24h_usd"]),
+        "Fees 24h (pool)": fmt_usd(r["fees_24h_usd"]),
+        "Vol/TVL": f"{r['volume_tvl']:.2f}x"
+                   if r["volume_tvl"] is not None else "—",
+        "Variação 24h": fmt_pct(r["change_24h_pct"]),
+        "Idade": fmt_age(r["age_days"]),
+        "Txns 24h": r["txns_24h"] if r["txns_24h"] is not None else "—",
+        "Link": r["link"],
+    } for r in enriched]
+    if pd is not None:
+        st.dataframe(
+            pd.DataFrame(display), width="stretch", hide_index=True,
+            column_config={"Link": st.column_config.LinkColumn(
+                "Link", display_text="abrir")})
+    else:
+        st.table(display)
+    st.caption(
+        "Como ler: **APR bruto** = volume 24h × fee × 365 ÷ TVL (só quando "
+        "o fee tier aparece no nome da pool; fee dinâmica/hook fica como "
+        "desconhecida). **APR ajustado** e **fees/dia p/ seu aporte** já "
+        "descontam a diluição do seu próprio dinheiro: fees24h × aporte ÷ "
+        "(TVL + aporte), supondo fatia proporcional do TVL. Faixa "
+        "concentrada pode coletar mais enquanto estiver no range, mas o "
+        "IL e a queda do token podem engolir as fees em minutos. "
+        "Fonte: API pública do GeckoTerminal.")
+
+
+def _tab_opp_correlated(data):
+    st.caption(
+        "Pares com pouca disparidade entre os tokens — sem ser "
+        "USDT/USDC nem stablecoin: ETH/wstETH, SOL/JitoSOL, WBTC/cbBTC, "
+        "ouro/ouro. Os dois lados representam quase o mesmo ativo, então "
+        "o IL é quase zero e faixa apertada funciona. É a camada entre a "
+        "base segura e o degen: menos taxa, muito menos vigilância.")
+    st.warning(
+        "⚠️ APY é foto anualizada do ritmo recente, **não garantia**. "
+        "O risco principal aqui não é o preço cair, é um lado "
+        "**descolar** do outro (depeg) ou o emissor quebrar — por isso "
+        "só emissor grande e TVL alto. LSTs (wstETH, JitoSOL...) rendem "
+        "staking por dentro além das fees; esse rendimento **não** está "
+        "incluído no fees/dia abaixo. APY reward é incentivo temporário: "
+        "quando ele domina, a pool está pagando para você ficar.")
+    c1, c2, c3, c4 = st.columns(4)
+    chain = c1.selectbox("Rede", ["todas"] + CORRELATED_CHAINS,
+                         key="corr_chain")
+    min_tvl = c2.number_input("TVL mínimo (US$)", min_value=0.0,
+                              step=10000.0, key="corr_min_tvl")
+    aporte_brl = c3.number_input("Seu aporte planejado (R$)",
+                                 min_value=0.0, step=10.0,
+                                 key="corr_aporte_brl")
+    sort_by = c4.selectbox(
+        "Ordenar por",
+        ["Fees/dia p/ seu aporte", "APY base", "TVL", "Volume 24h"],
+        key="corr_sort")
+    if st.button("🔄 Atualizar DefiLlama (cache de 10 min)"):
+        _cached_fetch_defillama.clear()
+
+    chains = None if chain == "todas" else (chain,)
+    try:
+        with st.spinner("Consultando a DefiLlama Yields..."):
+            rows = _cached_fetch_defillama(chains, float(min_tvl))
+    except Exception as exc:
+        st.error(str(exc))
+        st.markdown("Consulta manual: "
+                    "[defillama.com/yields](https://defillama.com/yields) "
+                    "— filtro **No IL**, sem stablecoins.")
+        return
+
+    usd_brl = (data.get("settings") or {}).get("usd_brl") or DEFAULT_USD_BRL
+    enriched = [{**r, **correlated_metrics(r, aporte_brl, usd_brl)}
+                for r in rows]
+    sort_keys = {"Fees/dia p/ seu aporte": "fees_day_brl",
+                 "APY base": "apy_base_pct", "TVL": "tvl_usd",
+                 "Volume 24h": "volume_1d_usd"}
+    key = sort_keys[sort_by]
+    enriched.sort(key=lambda r: (r.get(key) is not None, r.get(key) or 0),
+                  reverse=True)
+
+    if not enriched:
+        st.info("Nenhum par correlacionado passou nos filtros nessa rede "
+                "(Polygon e Robinhood Chain costumam não ter nenhum com "
+                "TVL alto). Tente 'todas' ou reduza o TVL mínimo.")
+        return
+
+    def _brl_day(v):
+        return f"R$ {v:,.4f}" if v is not None else "—"
+
+    display = [{
+        "Par": r["pool"], "Rede": r["chain"], "Protocolo": r["project"],
+        "TVL": fmt_usd(r["tvl_usd"]),
+        "Volume 24h": fmt_usd(r["volume_1d_usd"]),
+        "Volume 7d": fmt_usd(r["volume_7d_usd"]),
+        "APY base": fmt_pct(r["apy_base_pct"], 2),
+        "APY reward": fmt_pct(r["apy_reward_pct"], 2),
+        "Alerta": ("⚠️ reward domina" if r["reward_dominates"]
+                   else "⚠️ outlier" if r["outlier"] else ""),
+        "Fees/dia p/ seu aporte": _brl_day(r["fees_day_brl"]),
+        "% da pool seria sua": fmt_pct(r["share_pct"], 4),
+        "Capital p/ R$ 1/dia": fmt_brl(r["capital_for_1_brl_day"]),
+        "Adicionar liquidez": r.get("dex_link"),
+        "Fonte dos dados": r.get("source_link"),
+    } for r in enriched]
+    if pd is not None:
+        st.dataframe(
+            pd.DataFrame(display), width="stretch", hide_index=True,
+            column_config={
+                "Adicionar liquidez": st.column_config.LinkColumn(
+                    "Adicionar liquidez", display_text="Abrir pool ↗"),
+                "Fonte dos dados": st.column_config.LinkColumn(
+                    "Fonte dos dados", display_text="Ver fonte ↗"),
+            })
+    else:
+        st.table(display)
+    st.caption(
+        "Como ler: **fees/dia** = aporte × APY base ÷ 365 (só fees, sem "
+        "incentivo e sem staking embutido de LST), supondo manter o ritmo "
+        "recente e ficar dentro da faixa. **Capital p/ R$ 1/dia** = "
+        "36.500 ÷ APY base. Compare com a camada degen: aqui R$ 100 "
+        "rende centavos/dia, mas sem vigiar faixa nem temer o token ir "
+        "a zero — o preço dos dois lados anda junto. Fonte: API pública "
+        "DefiLlama Yields (ilRisk=no, sem stablecoins). "
+        "**Adicionar liquidez**: a DefiLlama não traz o endereço da "
+        "pool, então na Uniswap v3 o link já abre a criação de posição "
+        "com os dois tokens e o fee tier certos; nos outros protocolos "
+        "abre a página de pools da DEX p/ você buscar pelo endereço do "
+        "token (célula vazia = sem link confiável). **Fonte dos dados** "
+        "abre a pool na DefiLlama. Antes de conectar a carteira ou "
+        "assinar, confira rede, par, fee tier e endereço — link é "
+        "conveniência, não recomendação.")
+
+
+def tab_opportunities(data):
+    st.subheader("🔎 Oportunidades de pools por faixa de risco")
+    _opp_defaults()
+    preset_name = st.selectbox(
+        "Preset de risco (ajusta os filtros das camadas Base/Degen)",
+        list(RISK_PRESETS), key="risk_preset",
+        on_change=_apply_risk_preset)
+    st.caption(RISK_PRESETS[preset_name]["desc"]
+               + " Escada de metas: R$ 1 → 2 → 3 → 5 → 10/dia, "
+                 "diversificando entre as camadas em vez de apostar tudo "
+                 "numa pool só.")
+    sub_base, sub_corr, sub_degen = st.tabs(
+        ["🟢 Base (BaniPool)", "🔵 Pares Correlacionados (DefiLlama)",
+         "🔴 Radar Degen (GeckoTerminal)"])
+    with sub_base:
+        _tab_opp_base()
+    with sub_corr:
+        _tab_opp_correlated(data)
+    with sub_degen:
+        _tab_opp_degen()
+
+
+def tab_simulator(data):
+    st.subheader("🧮 Simulador de faixa (CLMM)")
+    st.caption("Compara faixas para o mesmo capital e preço: índice de coleta "
+               "relativo à primeira faixa (100 = referência), composição dos "
+               "tokens e distância até sair da faixa.")
+    active = [p for p in data["positions"] if p.get("active", True)
+              and p.get("range_min") and p.get("range_max")]
+    default_capital = 40.69
+    default_price = 1478.94
+    defaults = [("Atual", 1446.7, 1939.19), ("1300–1939", 1300, 1939.19),
+                ("1200–1939", 1200, 1939.19), ("1300–1800", 1300, 1800),
+                ("1300–1700", 1300, 1700)]
+    if active:
+        pos = active[0]
+        default_capital = position_patrimony(pos) or default_capital
+        default_price = pos.get("current_price") or default_price
+        defaults[0] = ("Atual", pos["range_min"], pos["range_max"])
+
+    c1, c2 = st.columns(2)
+    capital = c1.number_input("Capital (US$)", min_value=0.01, step=10.0,
+                              value=float(default_capital))
+    price = c2.number_input("Preço atual", min_value=0.01, step=1.0,
+                            value=float(default_price))
+    text = st.text_area(
+        "Faixas candidatas (uma por linha: nome;mínimo;máximo)",
+        value="\n".join(f"{n};{lo};{hi}" for n, lo, hi in defaults), height=140)
+
+    candidates = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split(";")]
+        if len(parts) != 3:
+            continue
+        try:
+            candidates.append((parts[0], float(parts[1]), float(parts[2])))
+        except ValueError:
+            continue
+    if not candidates:
+        st.warning("Informe ao menos uma faixa válida no formato nome;mínimo;máximo.")
+        return
+
+    rows, base_liquidity = [], None
+    for name, lo, hi in candidates:
+        metrics = clmm_range_metrics(capital, price, lo, hi)
+        if metrics is None:
+            continue
+        if base_liquidity is None:
+            base_liquidity = metrics["liquidity"]
+        rows.append({
+            "Faixa": name, "Mínimo": f"{lo:,.2f}", "Máximo": f"{hi:,.2f}",
+            "Índice de coleta": round(metrics["liquidity"] / base_liquidity * 100.0, 1),
+            "% volátil": fmt_pct(metrics["volatile_pct"]),
+            "% estável": fmt_pct(metrics["stable_pct"]),
+            "Aguenta queda": fmt_pct(metrics["downside_pct"]),
+            "Aguenta alta": fmt_pct(metrics["upside_pct"]),
+            "Na faixa?": "✅" if metrics["in_range"] else "❌",
+        })
+    if pd is not None and rows:
+        df = pd.DataFrame(rows)
+        st.dataframe(df, width="stretch", hide_index=True)
+        st.bar_chart(df.set_index("Faixa")["Índice de coleta"])
+    else:
+        st.table(rows)
+    st.caption("Índice maior = fatia maior das taxas enquanto estiver dentro da "
+               "faixa, assumindo mesma liquidez ativa da pool. Faixa mais larga "
+               "coleta menos por dia, mas fica mais tempo dentro do range. "
+               "Rebalancear exige fechar, ajustar tokens e reabrir (swap + gas).")
+
+
+def main():
+    st.set_page_config(page_title="DeFi Liquidity Manager", layout="wide",
+                       initial_sidebar_state="collapsed")
+    st.markdown("""
+    <style>
+        .stApp { background-color: #0e1117; }
+        div[data-testid="stMetric"] {
+            background-color: #1e2129; padding: 15px; border-radius: 10px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+        }
+        div[data-testid="stMetric"] label { color: #a0a0a0; }
+        .stButton>button { width: 100%; border-radius: 8px; }
+    </style>
+    """, unsafe_allow_html=True)
+
+    if not _check_password():
+        return
+
+    try:
+        data = load_data()
+    except Exception as exc:
+        st.error(f"Erro ao carregar os dados ({storage_label()}): {exc} "
+                 "Nada foi sobrescrito.")
+        return
+
+    st.title("💧 DeFi Liquidity Manager")
+    st.caption("Coleta de taxas em pools de liquidez · dados em "
+               f"{storage_label()} · nunca informe seed phrase/chave "
+               "privada de carteira aqui.")
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "🎯 Meta & Coletas", "📊 Posições", "🧾 Movimentações",
+        "🔎 Oportunidades", "🧮 Simulador de Faixa"])
+    with tab1:
+        tab_meta(data)
+    with tab2:
+        tab_positions(data)
+    with tab3:
+        tab_movements(data)
+    with tab4:
+        tab_opportunities(data)
+    with tab5:
+        tab_simulator(data)
+
+
+if __name__ == "__main__" and st is not None:
+    main()

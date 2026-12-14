@@ -1,0 +1,5 @@
+# Dependências do DeFi Liquidity Manager no Streamlit Community Cloud.
+# Só o que o streamlit_app.py realmente usa.
+streamlit>=1.45,<2
+pandas>=2.0,<3
+requests>=2.31,<3
