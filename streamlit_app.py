@@ -2093,12 +2093,22 @@ def main():
                        initial_sidebar_state="collapsed")
     st.markdown("""
     <style>
-        .stApp { background-color: #0e1117; }
+        :root { color-scheme: dark; }
+        .stApp { background-color: #0e1117; color: #fafafa; }
+        .block-container { padding-top: 2.5rem; }
+        .stApp h1, .stApp h2, .stApp h3, .stApp h4,
+        .stApp p, .stApp li, .stApp label,
+        .stApp [data-testid="stMarkdownContainer"],
+        .stApp [data-testid="stCaptionContainer"] { color: #fafafa; }
+        .stApp [data-testid="stCaptionContainer"] { color: #b8bcc4; }
+        .stApp [data-baseweb="tab"] { color: #c9ccd4; }
+        .stApp [aria-selected="true"][data-baseweb="tab"] { color: #ffffff; }
         div[data-testid="stMetric"] {
             background-color: #1e2129; padding: 15px; border-radius: 10px;
             box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
         }
         div[data-testid="stMetric"] label { color: #a0a0a0; }
+        div[data-testid="stMetricValue"] { color: #ffffff; }
         .stButton>button { width: 100%; border-radius: 8px; }
     </style>
     """, unsafe_allow_html=True)
