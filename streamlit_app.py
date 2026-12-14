@@ -1305,13 +1305,30 @@ def _check_password():
         return True
     if st.session_state.get("authenticated"):
         return True
+    # "Manter conectado": token derivado da senha guardado no endereço
+    # (query param), para atualizar a página não pedir senha de novo.
+    # Quem tiver o endereço completo com o token entra sem senha — não
+    # compartilhe esse link; trocar a senha invalida o token.
+    token = hashlib.sha256(("painel:" + expected).encode()).hexdigest()[:32]
+    try:
+        if hmac.compare_digest(str(st.query_params.get("auth", "")), token):
+            st.session_state["authenticated"] = True
+            return True
+    except Exception:
+        pass
     st.title("🔒 DeFi Liquidity Manager")
     typed = st.text_input("Senha do painel", type="password")
+    remember = st.checkbox("Manter conectado neste aparelho", value=True)
     if st.button("Entrar"):
         if hmac.compare_digest(
                 hashlib.sha256(typed.encode()).hexdigest(),
                 hashlib.sha256(expected.encode()).hexdigest()):
             st.session_state["authenticated"] = True
+            if remember:
+                try:
+                    st.query_params["auth"] = token
+                except Exception:
+                    pass
             st.rerun()
         else:
             st.error("Senha incorreta.")
