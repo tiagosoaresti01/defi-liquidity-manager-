@@ -2117,7 +2117,12 @@ def main():
         div[data-testid="stMetricDelta"] { color: #0a5c2e !important; background-color: #d7f0e0 !important; }
         div[data-testid="stMetricDelta"] * { color: #0a5c2e !important; }
         div[data-testid="stMetricDelta"] svg { fill: #0a5c2e !important; }
-        .stApp input, .stApp textarea { color: #111318; }
+        .stApp input, .stApp textarea { color: #fafafa !important; }
+        .stApp [data-baseweb="select"] *, .stApp [data-baseweb="input"] *,
+        .stApp [data-testid="stSelectbox"] *, .stApp [data-testid="stNumberInput"] *,
+        .stApp [data-testid="stTextInput"] *, .stApp [data-testid="stDateInput"] * { color: #fafafa !important; }
+        .stApp [data-baseweb="select"] > div, .stApp [data-baseweb="input"] {
+            background-color: #262a33 !important; }
     </style>
     """, unsafe_allow_html=True)
 
