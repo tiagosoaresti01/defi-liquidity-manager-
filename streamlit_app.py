@@ -2110,6 +2110,13 @@ def main():
         div[data-testid="stMetric"] label { color: #a0a0a0; }
         div[data-testid="stMetricValue"] { color: #ffffff; }
         .stButton>button { width: 100%; border-radius: 8px; }
+        .stApp .stButton>button, .stApp [data-testid="stFormSubmitButton"]>button {
+            background-color: #f0f2f6; color: #111318; border: 1px solid #4a4f5a;
+        }
+        .stApp .stButton>button p, .stApp [data-testid="stFormSubmitButton"]>button p { color: #111318; }
+        div[data-testid="stMetricDelta"] { color: #0a5c2e; }
+        div[data-testid="stMetricDelta"] svg { fill: #0a5c2e; }
+        .stApp input, .stApp textarea { color: #111318; }
     </style>
     """, unsafe_allow_html=True)
 
