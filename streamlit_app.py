@@ -1418,7 +1418,7 @@ def tab_meta(data):
                "divididas pela idade da posição. É média histórica, não garantia: "
                "fora da faixa a coleta para, e volume/APR variam.")
 
-    st.subheader("🪜 Escada de metas (R$/dia em taxas)")
+    st.subheader("📈 Escada de metas (R$/dia em taxas)")
     ladder = []
     for goal in GOAL_LADDER_BRL:
         need_usd = capital_needed_for_goal(
@@ -2114,8 +2114,9 @@ def main():
             background-color: #f0f2f6; color: #111318; border: 1px solid #4a4f5a;
         }
         .stApp .stButton>button p, .stApp [data-testid="stFormSubmitButton"]>button p { color: #111318; }
-        div[data-testid="stMetricDelta"] { color: #0a5c2e; }
-        div[data-testid="stMetricDelta"] svg { fill: #0a5c2e; }
+        div[data-testid="stMetricDelta"] { color: #0a5c2e !important; background-color: #d7f0e0 !important; }
+        div[data-testid="stMetricDelta"] * { color: #0a5c2e !important; }
+        div[data-testid="stMetricDelta"] svg { fill: #0a5c2e !important; }
         .stApp input, .stApp textarea { color: #111318; }
     </style>
     """, unsafe_allow_html=True)
