@@ -233,6 +233,110 @@ def ensure_chump_position(data):
     return data
 
 
+SOL_POSITION_MARKER = "sol-usdc-raydium-clmm-2026-12-12"
+
+
+def sol_position(pos_id=None):
+    """Posição SOL/USDC Raydium CLMM 0,04% (resumo de Tiago, 2026-12-13).
+
+    REGRA DE OURO: capital_invested = US$ 40,32 (entrada original na
+    AMM V4 em 2026-12-06), NUNCA os US$ 33,01 da migração para a CLMM
+    em 2026-12-12 — senão o prejuízo da queda do SOL some da conta.
+    Lucro real = (valor na pool + fees coletadas + saldo fora vindo da
+    migração) - 40,32. Na migração: pool US$ 32,68 + fora US$ 2,60 =
+    US$ 35,28, lucro real de -US$ 5,04.
+    """
+    return {
+        "id": pos_id or _new_id(),
+        "network": "Solana",
+        "protocol": "Raydium CLMM",
+        "pool": "SOL/USDC",
+        "type": "CLMM",
+        "capital_invested": 40.32,
+        "fees_accumulated": 0.0485,
+        "fees_collected": 0.0,
+        "current_value": 32.70,
+        "fee_tier": 0.04,
+        "range_min": 45.99,
+        "range_max": 71.99,
+        "current_price": 57.54,
+        "opened_at": "2026-12-12",
+        "wallet_address": "",
+        "notes": "Marcador " + SOL_POSITION_MARKER + ". REGRA DE OURO: "
+                 "custo base US$ 40,32 (AMM V4, 2026-12-06), nunca "
+                 "US$ 33,01 da migração. Migração em 2026-12-12: saiu "
+                 "da AMM V4 com US$ 32,97 (0,28 SOL + 16,42 USDC) e "
+                 "entrou na CLMM 0,04% com US$ 33,01 (0,29 SOL + "
+                 "16,25 USDC), faixa 45,99–71,99 (~±20% sobre "
+                 "US$ 57,50), APR estimado de 7,28% na abertura; "
+                 "0,03 SOL ficou fora para gas. Foto da abertura: "
+                 "posição US$ 32,69, preço US$ 57,47 dentro da faixa; "
+                 "Jupiter Portfolio (watch-only): total US$ 35,28 "
+                 "(pool US$ 32,68 + fora US$ 2,60), fees < US$ 0,01. "
+                 "Print de 2026-12-13 à noite: pending yield "
+                 "US$ 0,048487, posição US$ 32,7, preço US$ 57,54, "
+                 "APR exibido 2,6% (7D). Acompanhar/coletar: "
+                 "Raydium > Portfolio > Harvest; total rápido: "
+                 "Jupiter Portfolio watch-only. NÃO usar Krystal/Revert "
+                 "para Solana; Step Finance fechou (hack) — links com "
+                 "esse nome podem ser golpe.",
+        "active": True,
+        "in_range_manual": True,
+    }
+
+
+def sol_movements(pos_id):
+    return [
+        {"id": _new_id(), "position_id": pos_id, "date": "2026-12-06",
+         "action": "abertura", "amount_usd": 40.32, "fees_usd": 0.0,
+         "gas_usd": 0.0, "tx_hash": "",
+         "notes": "Entrada original na Raydium AMM V4 SOL/USDC "
+                  "(pool cega: taxa não aparecia). Custo base da "
+                  "regra de ouro: US$ 40,32."},
+        {"id": _new_id(), "position_id": pos_id, "date": "2026-12-12",
+         "action": "fechamento", "amount_usd": 32.97, "fees_usd": 0.0,
+         "gas_usd": 0.0, "tx_hash": "",
+         "notes": "Saída da AMM V4: 0,28 SOL + 16,42 USDC. "
+                  "Resultado -US$ 7,35 pela queda do SOL (~US$ 62 "
+                  "para ~US$ 56-57), não por taxa."},
+        {"id": _new_id(), "position_id": pos_id, "date": "2026-12-12",
+         "action": "abertura", "amount_usd": 33.01, "fees_usd": 0.0,
+         "gas_usd": 0.0, "tx_hash": "",
+         "notes": "Abertura na Raydium CLMM SOL/USDC 0,04%: "
+                  "0,29 SOL + 16,25 USDC, faixa 45,99–71,99, "
+                  "APR estimado de 7,28%. Custo base continua "
+                  "US$ 40,32 (regra de ouro)."},
+    ]
+
+
+def ensure_sol_position(data):
+    """Adiciona a SOL/USDC Raydium uma única vez, sem tocar no resto."""
+    settings = data.setdefault("settings", {})
+    seeded = settings.get("seeded_positions")
+    if not isinstance(seeded, list):
+        seeded = []
+    settings["seeded_positions"] = seeded
+    existing = next(
+        (pos for pos in data["positions"]
+         if SOL_POSITION_MARKER in str(pos.get("notes") or "")),
+        None,
+    )
+    if existing is None and SOL_POSITION_MARKER not in seeded:
+        existing = sol_position()
+        data["positions"].append(existing)
+    if existing is not None:
+        has_history = any(
+            m.get("position_id") == existing["id"]
+            and "regra de ouro" in str(m.get("notes") or "").lower()
+            for m in data["movements"]
+        )
+        if not has_history:
+            data["movements"].extend(sol_movements(existing["id"]))
+    if SOL_POSITION_MARKER not in seeded:
+        seeded.append(SOL_POSITION_MARKER)
+    return data
+
+
 def seed_data():
     """Dados iniciais: posições Polygon e CHUMP/WETH (2026-12-13).
 
@@ -280,11 +384,13 @@ def seed_data():
     ]
     chump = chump_position()
     movements.append(chump_opening_movement(chump["id"]))
+    sol = sol_position()
+    movements.extend(sol_movements(sol["id"]))
     return {
-        "positions": [position, chump],
+        "positions": [position, chump, sol],
         "movements": movements,
         "settings": {"goal_brl_per_day": 1.0, "usd_brl": DEFAULT_USD_BRL,
-                     "seeded_positions": [CHUMP_NFT_ID]},
+                     "seeded_positions": [CHUMP_NFT_ID, SOL_POSITION_MARKER]},
     }
 
 
@@ -371,7 +477,7 @@ def migrate_data(raw):
         "seeded_positions": [str(x) for x in seeded] if isinstance(seeded, list) else [],
     }
     data = {"positions": positions, "movements": movements, "settings": settings}
-    return ensure_chump_position(data)
+    return ensure_sol_position(ensure_chump_position(data))
 
 
 # ----------------------------------------------------------------------
