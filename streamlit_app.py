@@ -167,6 +167,7 @@ def chump_position(pos_id=None):
         "fees_accumulated": 0.0007,
         "fees_collected": 0.0,
         "current_value": 15.60,
+        "outside_balance_usd": 0.0,
         "fee_tier": 1.0,
         "range_min": 0.00047,
         "range_max": 0.00208,
@@ -256,6 +257,7 @@ def sol_position(pos_id=None):
         "fees_accumulated": 0.0485,
         "fees_collected": 0.0,
         "current_value": 32.70,
+        "outside_balance_usd": 2.60,
         "fee_tier": 0.04,
         "range_min": 45.99,
         "range_max": 71.99,
@@ -355,6 +357,7 @@ def seed_data():
         "fees_accumulated": 1.40,
         "fees_collected": 0.0,
         "current_value": 39.30,
+        "outside_balance_usd": 0.0,
         "fee_tier": 0.05,
         "range_min": 1446.7,
         "range_max": 1939.19,
@@ -406,6 +409,13 @@ def _f(value, default=0.0):
 
 def normalize_position(raw):
     raw = raw or {}
+    outside = raw.get("outside_balance_usd")
+    if outside is None and SOL_POSITION_MARKER in str(raw.get("notes") or ""):
+        # Dados salvos antes deste campo existir: o saldo fora da
+        # migração SOL/USDC (US$ 2,60) entra na conta da regra de
+        # ouro. Se o usuário editar para outro valor (inclusive 0),
+        # o valor salvo é respeitado nas próximas leituras.
+        outside = 2.60
     return {
         "id": str(raw.get("id") or _new_id()),
         "network": raw.get("network") or "",
@@ -416,6 +426,7 @@ def normalize_position(raw):
         "fees_accumulated": _f(raw.get("fees_accumulated")),
         "fees_collected": _f(raw.get("fees_collected")),
         "current_value": _f(raw.get("current_value")),
+        "outside_balance_usd": _f(outside),
         "fee_tier": _f(raw.get("fee_tier"), None) if raw.get("fee_tier") not in (None, "") else None,
         "range_min": _f(raw.get("range_min"), None) if raw.get("range_min") not in (None, "") else None,
         "range_max": _f(raw.get("range_max"), None) if raw.get("range_max") not in (None, "") else None,
@@ -677,8 +688,15 @@ def position_fees_total(position):
 
 
 def position_patrimony(position):
-    """Principal atual + fees ainda na pool + fees já coletadas."""
-    return _f(position.get("current_value")) + position_fees_total(position)
+    """Principal na pool + saldo fora dela + fees pendentes/coletadas.
+
+    O saldo fora (troco/reserva que veio do capital investido, ex.:
+    os US$ 2,60 da migração SOL/USDC) faz parte do patrimônio e do
+    PnL — sem ele, o prejuízo parece maior do que é.
+    """
+    return (_f(position.get("current_value"))
+            + _f(position.get("outside_balance_usd"))
+            + position_fees_total(position))
 
 
 def position_net_result(position):
@@ -1480,13 +1498,20 @@ def _position_form_fields(prefix, pos=None):
                                     key=f"{prefix}_value")
     active = c3.checkbox("Posição ativa", value=bool(pos.get("active", True)),
                          key=f"{prefix}_active")
-    c1, c2 = st.columns(2)
+    c1, c2, c3 = st.columns(3)
     fees_acc = c1.number_input("Fees acumuladas na pool (US$)", min_value=0.0, step=0.1,
                                value=float(pos.get("fees_accumulated") or 0.0),
                                key=f"{prefix}_fees_acc")
     fees_col = c2.number_input("Fees já coletadas (US$)", min_value=0.0, step=0.1,
                                value=float(pos.get("fees_collected") or 0.0),
                                key=f"{prefix}_fees_col")
+    outside = c3.number_input(
+        "Saldo fora da pool (US$)", min_value=0.0, step=0.1,
+        value=float(pos.get("outside_balance_usd") or 0.0),
+        key=f"{prefix}_outside",
+        help="Troco/reserva na carteira que veio do capital investido "
+             "(ex.: os US$ 2,60 fora da SOL/USDC). Entra no patrimônio "
+             "e no PnL; não é fees.")
     c1, c2, c3 = st.columns(3)
     range_min = c1.number_input("Faixa mínima (preço)", min_value=0.0, step=1.0,
                                 value=float(pos.get("range_min") or 0.0),
@@ -1509,6 +1534,7 @@ def _position_form_fields(prefix, pos=None):
         "opened_at": opened.isoformat(), "capital_invested": capital,
         "current_value": current_value, "active": active,
         "fees_accumulated": fees_acc, "fees_collected": fees_col,
+        "outside_balance_usd": outside,
         "range_min": range_min or None, "range_max": range_max or None,
         "current_price": current_price or None, "in_range_manual": in_manual,
         "wallet_address": wallet.strip(), "notes": notes.strip(),
@@ -1579,12 +1605,13 @@ def tab_meta(data):
 
     st.subheader("💰 PnL geral (todas as posições ativas)")
     total_principal = sum(_f(p["current_value"]) for p in positions)
+    total_outside = sum(_f(p.get("outside_balance_usd")) for p in positions)
     fees_pending = sum(_f(p["fees_accumulated"]) for p in positions)
     fees_collected = sum(_f(p["fees_collected"]) for p in positions)
     total_gas = sum(_f(m.get("gas_usd")) for m in movements)
     principal_change = total_principal - total_capital
-    pnl_total = total_principal + fees_pending + fees_collected \
-        - total_gas - total_capital
+    pnl_total = total_principal + total_outside + fees_pending \
+        + fees_collected - total_gas - total_capital
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total investido", fmt_usd(total_capital),
               delta=fmt_brl(total_capital * usd_brl))
@@ -1595,14 +1622,17 @@ def tab_meta(data):
               delta=f"pendentes {fmt_usd(fees_pending)} · "
                     f"coletadas {fmt_usd(fees_collected)}")
     c4.metric("Gas registrado", fmt_usd(total_gas))
-    c1, c2 = st.columns(2)
+    c1, c2, c3 = st.columns(3)
     c1.metric("PnL total", fmt_usd(pnl_total),
               delta=fmt_brl(pnl_total * usd_brl))
     c2.metric("PnL % sobre investido",
               fmt_pct(pnl_total / total_capital * 100.0
                       if total_capital else None, 2))
-    st.caption("PnL = principal atual + fees pendentes + fees coletadas "
-               "− gas registrado − total investido. O principal varia com o "
+    c3.metric("Saldo fora das pools", fmt_usd(total_outside),
+              delta="troco/reserva do capital")
+    st.caption("PnL = principal atual + saldo fora das pools + fees "
+               "pendentes + fees coletadas − gas registrado − total "
+               "investido. O principal varia com o "
                "preço dos tokens (desvalorização/valorização) e as fees "
                "pendentes também, até coletar. Gas só entra se registrado "
                "nas movimentações — hoje quase tudo está zerado, então o "
@@ -1611,12 +1641,15 @@ def tab_meta(data):
     for pos in positions:
         gas_pos = sum(_f(m.get("gas_usd")) for m in movements
                       if m.get("position_id") == pos.get("id"))
-        pnl_pos = (_f(pos["current_value"]) + position_fees_total(pos)
+        pnl_pos = (_f(pos["current_value"])
+                   + _f(pos.get("outside_balance_usd"))
+                   + position_fees_total(pos)
                    - gas_pos - _f(pos["capital_invested"]))
         pnl_rows.append({
             "Posição": f"{pos['pool']} ({pos['network']})",
             "Investido": fmt_usd(pos["capital_invested"]),
             "Principal atual": fmt_usd(pos["current_value"]),
+            "Saldo fora": fmt_usd(pos.get("outside_balance_usd")),
             "Fees pendentes": fmt_usd(pos["fees_accumulated"]),
             "Fees coletadas": fmt_usd(pos["fees_collected"]),
             "Gas": fmt_usd(gas_pos),
@@ -1669,6 +1702,7 @@ def tab_positions(data):
                 "Fee tier": fmt_pct(pos["fee_tier"], 2) if pos["fee_tier"] else "—",
                 "Capital": fmt_usd(pos["capital_invested"]),
                 "Principal atual": fmt_usd(pos["current_value"]),
+                "Saldo fora": fmt_usd(pos.get("outside_balance_usd")),
                 "Fees acum.": fmt_usd(pos["fees_accumulated"]),
                 "Fees colet.": fmt_usd(pos["fees_collected"]),
                 "Patrimônio": fmt_usd(position_patrimony(pos)),
