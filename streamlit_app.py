@@ -346,8 +346,262 @@ def ensure_sol_position(data):
     return data
 
 
+
+# ----------------------------------------------------------------------
+# Noite de 2026-12-14: coleta/fechamento CHUMP, rebalanceamento Polygon
+# e abertura CASHCAT (migração idempotente, roda uma única vez)
+# ----------------------------------------------------------------------
+
+NIGHT_20261214_MARKER = "movimentacoes-noite-2026-12-14"
+POLYGON_OLD_NFT_ID = "3007702"
+POLYGON_NEW_NFT_ID = "3017083"
+CASHCAT_NFT_ID = "1820392"
+CASHCAT_POOL_ADDRESS = "0xd42a491087a15e5afd51feb3606066cc152d2b09"
+CASHCAT_TOKEN_ADDRESS = "0x020bfc650a365f8bb26819deaabf3e21291018b4"
+
+
+def cashcat_position(pos_id=None):
+    """Posição degen CASHCAT/WETH 0,3% aberta em 2026-12-14 (#1820392).
+
+    capital_invested = US$ 17,68 é o envelope degen original que chegou
+    à Robinhood Chain (0,01187 ETH em 2026-12-13), NÃO o depósito de
+    US$ 20,62: o depósito já inclui o lucro/fees da CHUMP reinvestidos,
+    então usar o depósito como custo apagaria esse ganho da conta.
+    Pelo mesmo motivo fees_collected nasce 0 aqui: as fees da CHUMP
+    (US$ 1,72) já estão dentro do principal/saldo fora — somá-las de
+    novo contaria duas vezes. O histórico fica nas movimentações.
+    Faixa ampla -50%/+100% sobre ~US$ 0,0477 (min/max em WETH por
+    CASHCAT de 0,00001725/0,00006899 nos prints).
+    """
+    return {
+        "id": pos_id or _new_id(),
+        "network": "Robinhood Chain",
+        "protocol": "Uniswap V3",
+        "pool": "CASHCAT/WETH",
+        "type": "CLMM",
+        "capital_invested": 17.68,
+        "fees_accumulated": 0.0003,
+        "fees_collected": 0.0,
+        "current_value": 20.62,
+        "outside_balance_usd": 1.18,
+        "fee_tier": 0.3,
+        "range_min": 0.0239,
+        "range_max": 0.0958,
+        "current_price": 0.0477,
+        "opened_at": "2026-12-14",
+        "wallet_address": "0x4FACC2d8B4ED56652BF2D4b9E76e9B18749baB55",
+        "notes": "NFT #1820392. Aberta em 2026-12-14 com o capital "
+                 "degen que saiu da CHUMP: swap de 0,0075 ETH por "
+                 "219,47 CASHCAT e depósito de 218,59 CASHCAT + "
+                 "0,007 WETH (~US$ 20,62), faixa ampla -50%/+100% "
+                 "sobre ~US$ 0,0477, dentro da faixa na abertura. "
+                 "Saldo fora ~0,00085 ETH (US$ 1,18) para gas. "
+                 "Custo base US$ 17,68 = envelope degen original "
+                 "(0,01187 ETH que chegou à Robinhood Chain em "
+                 "2026-12-13); o depósito maior já inclui lucro e "
+                 "fees da CHUMP reinvestidos, por isso fees "
+                 "coletadas não são somadas de novo aqui. Pool "
+                 "0xd42a491087a15e5afd51feb3606066cc152d2b09; token "
+                 "CASHCAT 0x020bfc650a365f8bb26819deaabf3e21291018b4 "
+                 "(triado sem pausa/mint/blacklist em 2026-12-14).",
+        "active": True,
+        "in_range_manual": True,
+    }
+
+
+def _night_movement(pos_id, key, action, amount, fees=0.0, gas=0.0,
+                    notes=""):
+    return {
+        "id": _new_id(), "position_id": pos_id, "date": "2026-12-14",
+        "action": action, "amount_usd": amount, "fees_usd": fees,
+        "gas_usd": gas, "tx_hash": "",
+        "notes": f"[{NIGHT_20261214_MARKER}:{key}] " + notes,
+    }
+
+
+def apply_night_20261214(data):
+    """Aplica as movimentações da noite de 2026-12-14 uma única vez.
+
+    Idempotente pelo marcador em settings["seeded_positions"]: na
+    segunda execução não duplica movimentações nem sobrescreve edições
+    posteriores do usuário. Preserva ids e custo base existentes:
+    - CHUMP #1811375: coleta US$ 1,72, fechamento e swap do resto;
+      posição marcada inativa (histórico e fees coletadas preservados).
+    - Polygon: a posição antiga #3007702 é transformada na nova
+      #3017083 (mesmo id/histórico), faixa 1.299,90–1.699,40, custo
+      base preservado (divergência US$ 40 vs ~US$ 43 não confirmada);
+      fees coletadas de US$ 1,42 foram reinvestidas no principal e no
+      saldo fora, por isso fees_collected volta a 0 sem perda no PnL
+      (somar de novo contaria duas vezes; o registro fica nas
+      movimentações e no card de coletado em 30 dias).
+    - CASHCAT #1820392: nova posição degen (ver cashcat_position).
+    - SOL/USDC: só foto nova (valor/pending yield/preço); o saldo fora
+      NÃO é sobrescrito (print mostrava US$ 2,52 vs US$ 2,60
+      registrados — divergência anotada nas notas).
+    """
+    settings = data.setdefault("settings", {})
+    seeded = settings.get("seeded_positions")
+    if not isinstance(seeded, list):
+        seeded = []
+    settings["seeded_positions"] = seeded
+    if NIGHT_20261214_MARKER in seeded:
+        return data
+
+    positions = data["positions"]
+    movements = data["movements"]
+
+    def find(*needles):
+        for pos in positions:
+            notes = str(pos.get("notes") or "")
+            if any(n in notes for n in needles):
+                return pos
+        return None
+
+    def add_movement(mov):
+        key = mov["notes"].split("]")[0] + "]"
+        if not any(key in str(m.get("notes") or "") for m in movements):
+            movements.append(mov)
+
+    # --- CHUMP: coleta, fechamento e swap do resto -------------------
+    chump = find(CHUMP_NFT_ID, CHUMP_POOL_ADDRESS)
+    if chump is not None:
+        chump["active"] = False
+        chump["current_value"] = 0.0
+        chump["fees_accumulated"] = 0.0
+        chump["fees_collected"] = 1.72
+        chump["outside_balance_usd"] = 0.0
+        chump["current_price"] = 0.00264
+        chump["in_range_manual"] = False
+        chump["notes"] = (str(chump.get("notes") or "") +
+            " ENCERRADA em 2026-12-14 à noite: coleta de US$ 0,67 em "
+            "WETH + 412,79 CHUMP (~US$ 1,05), fechamento com principal "
+            "de ~US$ 17,95 em WETH e swap do resto (948,40 CHUMP -> "
+            "0,001557 ETH, US$ 2,16). Saldo degen resultante de "
+            "0,016 ETH na Robinhood Chain, reaplicado na CASHCAT. "
+            "CHUMP segue só no radar para reentrada em recuo "
+            "~US$ 0,0018–0,0020 com volume forte.").strip()
+        add_movement(_night_movement(
+            chump["id"], "chump-coleta", "coleta", 1.72, fees=1.72,
+            gas=0.01,
+            notes="Primeira coleta CHUMP #1811375: US$ 0,67 em WETH + "
+                  "412,79 CHUMP (~US$ 1,05); posição fora da faixa "
+                  "por cima. Hash não registrado."))
+        add_movement(_night_movement(
+            chump["id"], "chump-fechamento", "fechamento", 17.95,
+            notes="Fechamento CHUMP #1811375: principal ~US$ 17,95 "
+                  "em WETH para a carteira. Gas não registrado "
+                  "(declarado ausente, não zerado de verdade)."))
+        add_movement(_night_movement(
+            chump["id"], "chump-swap-resto", "rebalanceamento", 2.16,
+            notes="Swap do resto: 948,40 CHUMP (troco da abertura + "
+                  "fees coletadas) -> 0,001557 ETH (US$ 2,16). O "
+                  "portfólio exibia US$ 4,67 inflado; o preço real "
+                  "da pool era ~US$ 0,0026."))
+
+    # --- Polygon: fecha #3007702 e reabre #3017083 na faixa nova -----
+    polygon = find(POLYGON_NEW_NFT_ID, POLYGON_OLD_NFT_ID)
+    if polygon is None:
+        polygon = next(
+            (pos for pos in positions
+             if pos.get("network") == "Polygon"
+             and "WETH/USDT" in str(pos.get("pool") or "")), None)
+    if polygon is None:
+        polygon = {
+            "id": _new_id(), "network": "Polygon",
+            "protocol": "Uniswap V3", "pool": "WETH/USDT0",
+            "type": "CLMM", "capital_invested": 40.00,
+            "wallet_address": "0x4FACC2d8B4ED56652BF2D4b9E76e9B18749baB55",
+            "notes": "NFT #3007702 (posição original).",
+        }
+        positions.append(polygon)
+    polygon.update({
+        "network": "Polygon", "protocol": "Uniswap V3",
+        "pool": "WETH/USDT0", "type": "CLMM",
+        "fees_accumulated": 0.0, "fees_collected": 0.0,
+        "current_value": 36.63, "outside_balance_usd": 2.20,
+        "fee_tier": 0.05, "range_min": 1299.90, "range_max": 1699.40,
+        "current_price": 1391.39, "opened_at": "2026-12-14",
+        "active": True, "in_range_manual": True,
+    })
+    # capital_invested NÃO é sobrescrito: custo base da posição antiga
+    # preservado (US$ 40 do painel; divergência vs ~US$ 43 on-chain
+    # segue não confirmada por Tiago).
+    polygon["notes"] = (str(polygon.get("notes") or "") +
+        " REBALANCEADA em 2026-12-14 à noite: remoção de 100% da "
+        "#3007702 incluindo tarifas (principal 0,027 WETH/US$ 37,01 "
+        "+ fees US$ 0,68 em WETH e 0,739 USDT0, total US$ 1,42; gas "
+        "US$ 0,01), swap de 0,00633 WETH (~US$ 8,80) por USDT0 "
+        "(contrato 0xc2132d05…04b58e8f) e nova posição #3017083 "
+        "(ticks -204620 a -201940), faixa 1.299,90–1.699,40, "
+        "depósito de 0,01949 WETH + 9,53 USDT0 (~US$ 36,63), "
+        "mercado a 1.391,39 dentro da faixa. Sobrou ~0,0016 WETH "
+        "(~US$ 2,20) fora como reserva. Custo base preservado da "
+        "posição antiga, sem resetar: divergência US$ 40 (painel) "
+        "vs ~US$ 43 (depósitos on-chain) segue não confirmada. "
+        "Fees coletadas foram reinvestidas no principal/saldo fora; "
+        "por isso fees coletadas da posição nova começa em 0 — o "
+        "histórico está nas movimentações.").strip()
+    add_movement(_night_movement(
+        polygon["id"], "polygon-coleta", "coleta", 1.42, fees=1.42,
+        notes="Tarifas da #3007702 coletadas junto com a remoção: "
+              "US$ 0,68 em WETH + 0,739 USDT0 (total US$ 1,42)."))
+    add_movement(_night_movement(
+        polygon["id"], "polygon-fechamento", "fechamento", 37.01,
+        gas=0.01,
+        notes="Remoção de 100% da #3007702 (faixa 1.446,7–1.939,19, "
+              "fora do intervalo por baixo): principal 0,027 WETH "
+              "(US$ 37,01). Gas US$ 0,01."))
+    add_movement(_night_movement(
+        polygon["id"], "polygon-swap", "rebalanceamento", 8.80,
+        notes="Swap de 0,00633 WETH (~US$ 8,80) por USDT0 para a "
+              "proporção da faixa nova. Gas não registrado."))
+    add_movement(_night_movement(
+        polygon["id"], "polygon-abertura", "abertura", 36.63,
+        notes="Abertura da #3017083: 0,01949 WETH + 9,53 USDT0 "
+              "(~US$ 36,63), faixa 1.299,90–1.699,40, mercado a "
+              "1.391,39. Valor é o depósito (principal + fees "
+              "reinvestidas), não capital novo: custo base segue o "
+              "da posição antiga. Gas não registrado."))
+
+    # --- CASHCAT: nova posição degen ---------------------------------
+    cashcat = find(CASHCAT_NFT_ID, CASHCAT_POOL_ADDRESS)
+    if cashcat is None:
+        cashcat = cashcat_position()
+        positions.append(cashcat)
+    add_movement(_night_movement(
+        cashcat["id"], "cashcat-swap", "rebalanceamento", 10.38,
+        notes="Swap de 0,0075 ETH (US$ 10,41) por 219,47 CASHCAT "
+              "(US$ 10,38), contrato conferido 0x020b…18b4."))
+    add_movement(_night_movement(
+        cashcat["id"], "cashcat-abertura", "abertura", 20.62,
+        notes="Abertura CASHCAT/WETH 0,3% #1820392: 218,59 "
+              "CASHCAT + 0,007 WETH (~US$ 20,62), faixa ampla "
+              "-50%/+100% sobre ~US$ 0,0477. Depósito inclui lucro/"
+              "fees da CHUMP reinvestidos; custo base é o envelope "
+              "degen original (US$ 17,68). Gas não registrado."))
+
+    # --- SOL/USDC: só foto nova, sem sobrescrever saldo fora ---------
+    sol = find(SOL_POSITION_MARKER)
+    if sol is not None:
+        sol["current_value"] = 32.09
+        sol["fees_accumulated"] = 0.096
+        sol["current_price"] = 55.62
+        sol["in_range_manual"] = True
+        sol["notes"] = (str(sol.get("notes") or "") +
+            " Foto de 2026-12-14 à noite: posição US$ 32,09, "
+            "pending yield US$ 0,096, preço US$ 55,62 dentro da "
+            "faixa, sem coleta ainda. Print mostrava US$ 2,52 fora "
+            "da pool, divergindo dos US$ 2,60 registrados — saldo "
+            "fora mantido como estava até Tiago confirmar.").strip()
+
+    seeded.append(NIGHT_20261214_MARKER)
+    if CASHCAT_NFT_ID not in seeded:
+        seeded.append(CASHCAT_NFT_ID)
+    return data
+
+
 def seed_data():
-    """Dados iniciais: posições Polygon e CHUMP/WETH (2026-12-13).
+    """Dados iniciais no estado de 2026-12-14 à noite.
 
     capital_invested usa US$ 40,00 (valor do painel original do usuário);
     os depósitos on-chain somam aproximadamente US$ 43 — ajuste no painel
@@ -396,12 +650,15 @@ def seed_data():
     movements.append(chump_opening_movement(chump["id"]))
     sol = sol_position()
     movements.extend(sol_movements(sol["id"]))
-    return {
+    data = {
         "positions": [position, chump, sol],
         "movements": movements,
         "settings": {"goal_brl_per_day": 1.0, "usd_brl": DEFAULT_USD_BRL,
                      "seeded_positions": [CHUMP_NFT_ID, SOL_POSITION_MARKER]},
     }
+    # Seed do zero já nasce no estado atual (pós-noite de 2026-12-14):
+    # CHUMP encerrada, Polygon na faixa nova, CASHCAT aberta.
+    return apply_night_20261214(data)
 
 
 def _f(value, default=0.0):
@@ -495,7 +752,8 @@ def migrate_data(raw):
         "seeded_positions": [str(x) for x in seeded] if isinstance(seeded, list) else [],
     }
     data = {"positions": positions, "movements": movements, "settings": settings}
-    return ensure_sol_position(ensure_chump_position(data))
+    return apply_night_20261214(
+        ensure_sol_position(ensure_chump_position(data)))
 
 
 # ----------------------------------------------------------------------
@@ -1709,7 +1967,11 @@ def tab_meta(data):
                "pendentes + fees coletadas − gas registrado − total "
                "investido. O principal varia com o "
                "preço dos tokens (desvalorização/valorização) e as fees "
-               "pendentes também, até coletar. Gas só entra se registrado "
+               "pendentes também, até coletar. Fees já coletadas e "
+               "reinvestidas numa posição nova entram pelo principal/"
+               "saldo fora (não somam de novo como coletadas, senão "
+               "contaria duas vezes); o histórico fica nas "
+               "movimentações. Gas só entra se registrado "
                "nas movimentações — hoje quase tudo está zerado, então o "
                "PnL real é um pouco menor que o exibido.")
     pnl_rows = []
