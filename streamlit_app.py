@@ -71,6 +71,20 @@ ACTIONS = ["abertura", "aumento", "coleta", "rebalanceamento",
            "retirada", "fechamento"]
 DEFAULT_USD_BRL = 5.40  # apenas padrão editável na aba Meta & Coletas
 
+# Projeção "Caminho para os R$ 100 mil" (comparativo de 2026-12-15:
+# investimento tradicional vs pools, R$ 1.000 + R$ 300/mês). Valores
+# editáveis na aba Meta & Coletas e persistidos em settings; as taxas
+# das pools são líquidas estimadas (já descontando perdas, tempo fora
+# da faixa, gas e swaps), nunca promessa de rendimento.
+PROJECTION_DEFAULTS = {
+    "projection_initial_brl": 1000.0,
+    "projection_monthly_brl": 300.0,
+    "projection_goal_brl": 100000.0,
+    "projection_rate_traditional_pct": 14.0,
+    "projection_rate_pools_pct": 30.0,
+    "projection_rate_pools_good_pct": 50.0,
+}
+
 BANIPOOL_API_URL = "https://banipool.com/api/v1/pools"
 BANIPOOL_CHAINS = ["todas", "solana", "polygon", "base", "arbitrum",
                    "robinhood", "bnb", "ethereum"]
@@ -654,6 +668,7 @@ def seed_data():
         "positions": [position, chump, sol],
         "movements": movements,
         "settings": {"goal_brl_per_day": 1.0, "usd_brl": DEFAULT_USD_BRL,
+                     **PROJECTION_DEFAULTS,
                      "seeded_positions": [CHUMP_NFT_ID, SOL_POSITION_MARKER]},
     }
     # Seed do zero já nasce no estado atual (pós-noite de 2026-12-14):
@@ -746,11 +761,17 @@ def migrate_data(raw):
                  if isinstance(m, dict)] if isinstance(raw.get("movements"), list) else []
     settings_raw = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
     seeded = settings_raw.get("seeded_positions")
-    settings = {
+    # Preserva qualquer outra chave já salva (não apaga edições nem
+    # marcadores futuros) e completa os padrões da projeção dos
+    # R$ 100 mil quando ainda não existem nos dados salvos.
+    settings = dict(settings_raw)
+    settings.update({
         "goal_brl_per_day": _f(settings_raw.get("goal_brl_per_day"), 1.0) or 1.0,
         "usd_brl": _f(settings_raw.get("usd_brl"), DEFAULT_USD_BRL) or DEFAULT_USD_BRL,
         "seeded_positions": [str(x) for x in seeded] if isinstance(seeded, list) else [],
-    }
+    })
+    for key, default in PROJECTION_DEFAULTS.items():
+        settings[key] = _f(settings_raw.get(key), default) or default
     data = {"positions": positions, "movements": movements, "settings": settings}
     return apply_night_20261214(
         ensure_sol_position(ensure_chump_position(data)))
@@ -1033,6 +1054,60 @@ def capital_needed_for_goal(goal_usd_per_day, fees_day_usd, capital_usd):
         return None
     rate = fees_day_usd / capital_usd
     return goal_usd_per_day / rate
+
+def projection_months_to_goal(initial_brl, monthly_brl, annual_rate_pct,
+                              goal_brl, max_months=600):
+    """Meses até atingir a meta com aporte mensal e juros compostos.
+
+    Taxa mensal equivalente: (1 + taxa anual) ** (1/12) - 1. A cada mês
+    o saldo rende e depois entra o aporte. Retorna None se a meta não
+    for atingida em max_months (ex.: taxa e aporte zerados).
+    Conferência (R$ 1.000 + R$ 300/mês -> R$ 100 mil): 14% a.a. = 138
+    meses (11a6m), 30% a.a. = 94 meses (7a10m), 50% a.a. = 72 (6a).
+    """
+    balance = _f(initial_brl)
+    monthly = max(_f(monthly_brl), 0.0)
+    goal = _f(goal_brl)
+    if goal <= 0:
+        return None
+    if balance >= goal:
+        return 0
+    rate = _f(annual_rate_pct) / 100.0
+    monthly_rate = (1.0 + rate) ** (1.0 / 12.0) - 1.0 if rate > -1.0 else -1.0
+    for month in range(1, max_months + 1):
+        balance = balance * (1.0 + monthly_rate) + monthly
+        if balance >= goal:
+            return month
+    return None
+
+
+def projection_curve(initial_brl, monthly_brl, annual_rate_pct, months):
+    """Saldo mês a mês (mês 0 = valor inicial), lista com months+1 itens."""
+    balance = _f(initial_brl)
+    monthly = max(_f(monthly_brl), 0.0)
+    rate = _f(annual_rate_pct) / 100.0
+    monthly_rate = (1.0 + rate) ** (1.0 / 12.0) - 1.0 if rate > -1.0 else -1.0
+    curve = [balance]
+    for _ in range(max(int(months), 0)):
+        balance = balance * (1.0 + monthly_rate) + monthly
+        curve.append(balance)
+    return curve
+
+
+def format_months_pt(months):
+    """138 -> '11 anos e 6 meses'; None -> 'não atinge no horizonte'."""
+    if months is None:
+        return "não atinge em 50 anos"
+    if months <= 0:
+        return "já atingida"
+    years, rest = divmod(int(months), 12)
+    parts = []
+    if years:
+        parts.append(f"{years} ano" + ("s" if years > 1 else ""))
+    if rest:
+        parts.append(f"{rest} " + ("meses" if rest > 1 else "mês"))
+    return " e ".join(parts)
+
 
 
 def clmm_range_metrics(capital, price, range_min, range_max):
@@ -1874,6 +1949,139 @@ def _position_form_fields(prefix, pos=None):
     }
 
 
+def _projection_section(data, total_patrimony_usd, usd_brl):
+    """Projeção 'Caminho para os R$ 100 mil' na aba Meta & Coletas.
+
+    Duas bases, rotuladas: (1) cenário de referência editável
+    (padrão R$ 1.000 + R$ 300/mês) com as curvas dos três cenários;
+    (2) a partir do patrimônio atual nas pools, convertido pelo
+    câmbio do painel. Cenários ilustrativos, sem garantia.
+    """
+    settings = data["settings"]
+    cfg = {key: _f(settings.get(key), default) or default
+           for key, default in PROJECTION_DEFAULTS.items()}
+    initial = cfg["projection_initial_brl"]
+    monthly = cfg["projection_monthly_brl"]
+    goal = cfg["projection_goal_brl"]
+    scenarios = [
+        ("Tradicional bom", cfg["projection_rate_traditional_pct"]),
+        ("Pools pé no chão (líquido)", cfg["projection_rate_pools_pct"]),
+        ("Pools anos bons (líquido)",
+         cfg["projection_rate_pools_good_pct"]),
+    ]
+    current_brl = max(_f(total_patrimony_usd), 0.0) * usd_brl
+    pct_goal = current_brl / goal * 100.0 if goal > 0 else 0.0
+    missing = max(goal - current_brl, 0.0)
+
+    st.subheader(f"🏁 Caminho para os {fmt_brl(goal)}")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("⭐ Você está aqui (patrimônio nas pools)",
+              fmt_brl(current_brl),
+              delta=f"{fmt_usd(total_patrimony_usd)} × câmbio {usd_brl:.2f}")
+    c2.metric("Percentual da meta", fmt_pct(pct_goal, 2),
+              delta=f"em {date.today().strftime('%d/%m/%Y')}")
+    c3.metric("Faltam para a meta", fmt_brl(missing))
+    st.progress(min(pct_goal / 100.0, 1.0),
+                text=f"{fmt_brl(current_brl)} de {fmt_brl(goal)} "
+                     f"({fmt_pct(pct_goal, 2)})")
+
+    months_base = [projection_months_to_goal(initial, monthly, rate, goal)
+                   for _, rate in scenarios]
+    months_current = [projection_months_to_goal(current_brl, monthly,
+                                                rate, goal)
+                      for _, rate in scenarios]
+    horizon = max([m for m in months_base if m] + [12])
+    horizon = min(horizon, 360)
+    if pd is not None:
+        chart = {"Anos": [m / 12.0 for m in range(horizon + 1)]}
+        for (label, rate), months in zip(scenarios, months_base):
+            name = f"{label} · {rate:.0f}% a.a."
+            if months:
+                name += f" → meta em {format_months_pt(months)}"
+            chart[name] = [v / 1000.0 for v in
+                           projection_curve(initial, monthly, rate, horizon)]
+        chart["Meta"] = [goal / 1000.0] * (horizon + 1)
+        # Marcador "você está aqui": ponto único no mês 0, no nível do
+        # patrimônio atual (o resto da série fica vazio de propósito).
+        chart["⭐ Você está aqui"] = [current_brl / 1000.0] + [None] * horizon
+        st.line_chart(pd.DataFrame(chart).set_index("Anos"))
+        st.caption("Eixo vertical em mil R$. Curvas do cenário de "
+                   f"referência: {fmt_brl(initial)} iniciais + "
+                   f"{fmt_brl(monthly)}/mês, reinvestindo tudo. A estrela "
+                   "no canto inferior esquerdo é o seu patrimônio atual "
+                   "nas pools — no começo ela fica colada no zero porque "
+                   "a escala vai até a meta; o percentual exato está nos "
+                   "cards acima.")
+
+    rows = []
+    for (label, rate), m_base, m_cur in zip(scenarios, months_base,
+                                            months_current):
+        rows.append({
+            "Cenário": label,
+            "Taxa (a.a.)": f"{rate:.0f}%",
+            f"Prazo no cenário de referência "
+            f"({fmt_brl(initial)} + {fmt_brl(monthly)}/mês)":
+                format_months_pt(m_base),
+            "Prazo a partir do seu patrimônio atual "
+            f"({fmt_brl(current_brl)} + {fmt_brl(monthly)}/mês)":
+                format_months_pt(m_cur),
+            "Total aportado do bolso (referência)":
+                fmt_brl(initial + monthly * m_base) if m_base else "—",
+        })
+    if pd is not None:
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    else:
+        st.table(rows)
+    st.caption("⚠️ Cenários ilustrativos, sem garantia de rendimento. As "
+               "taxas das pools são líquidas estimadas — já descontando, "
+               "na hipótese, perdas (impermanent loss e queda de token), "
+               "tempo fora da faixa sem coletar, gas e swaps — e variam "
+               "muito de ano para ano; anos ruins alongam o prazo. O "
+               "tradicional também é hipótese (ex.: ~100% do CDI), antes "
+               "de imposto e inflação. A maior alavanca sob seu controle "
+               "é o aporte mensal: aumentar o aporte encurta o prazo sem "
+               "aumentar o risco.")
+
+    with st.expander("⚙️ Ajustar projeção (valor inicial, aporte, meta e taxas)"):
+        with st.form("projection_form"):
+            c1, c2, c3 = st.columns(3)
+            new_initial = c1.number_input(
+                "Valor inicial do cenário (R$)", min_value=0.0, step=100.0,
+                value=float(initial))
+            new_monthly = c2.number_input(
+                "Aporte mensal (R$)", min_value=0.0, step=50.0,
+                value=float(monthly))
+            new_goal = c3.number_input(
+                "Meta (R$)", min_value=1.0, step=1000.0, value=float(goal))
+            c1, c2, c3 = st.columns(3)
+            new_rate_trad = c1.number_input(
+                "Tradicional (% a.a.)", min_value=0.0, max_value=500.0,
+                step=1.0, value=float(cfg["projection_rate_traditional_pct"]))
+            new_rate_pools = c2.number_input(
+                "Pools pé no chão, líquido (% a.a.)", min_value=0.0,
+                max_value=500.0, step=1.0,
+                value=float(cfg["projection_rate_pools_pct"]))
+            new_rate_good = c3.number_input(
+                "Pools anos bons, líquido (% a.a.)", min_value=0.0,
+                max_value=500.0, step=1.0,
+                value=float(cfg["projection_rate_pools_good_pct"]))
+            if st.form_submit_button("Salvar projeção"):
+                # Preserva todas as outras chaves (seeded_positions,
+                # meta/câmbio etc.): só as da projeção são substituídas.
+                data["settings"] = {
+                    **data["settings"],
+                    "projection_initial_brl": new_initial,
+                    "projection_monthly_brl": new_monthly,
+                    "projection_goal_brl": new_goal,
+                    "projection_rate_traditional_pct": new_rate_trad,
+                    "projection_rate_pools_pct": new_rate_pools,
+                    "projection_rate_pools_good_pct": new_rate_good,
+                }
+                save_data(data)
+                st.success("Projeção salva.")
+                st.rerun()
+
+
 def tab_meta(data):
     positions = [p for p in data["positions"] if p.get("active", True)]
     movements = data["movements"]
@@ -2008,6 +2216,8 @@ def tab_meta(data):
     c3.metric("Patrimônio atual", fmt_usd(total_patrimony),
               delta=f"{fmt_usd(net)} vs capital")
     c4.metric("Posições na faixa", f"{in_count} / {len(positions)}")
+
+    _projection_section(data, total_patrimony, usd_brl)
 
     with st.expander("⚙️ Ajustar meta e câmbio"):
         with st.form("settings_form"):
