@@ -128,13 +128,20 @@ DEX_POOLS_PAGES = {
     "orca-dex": "https://www.orca.so/pools",
     "raydium-clmm": "https://raydium.io/liquidity-pools/",
     "raydium-amm": "https://raydium.io/liquidity-pools/",
+    "raydium": "https://raydium.io/liquidity-pools/",
     "meteora-dlmm": "https://app.meteora.ag/dlmm",
+    "meteora": "https://app.meteora.ag/dlmm",
     "aerodrome": "https://aerodrome.finance/liquidity",
     "aerodrome-v1": "https://aerodrome.finance/liquidity",
     "aerodrome-slipstream": "https://aerodrome.finance/liquidity",
     "curve-dex": "https://curve.finance/dex",
     "camelot-v3": "https://app.camelot.exchange",
     "kyberswap-fairflow": "https://kyberswap.com/earn",
+}
+# Slug de rede do GeckoTerminal -> slug da Uniswap (explore/pools).
+GECKO_TO_UNISWAP_CHAIN = {
+    "robinhood": "robinhood", "polygon_pos": "polygon",
+    "base": "base", "arbitrum": "arbitrum", "eth": "ethereum",
 }
 
 
@@ -1109,6 +1116,8 @@ def normalize_geckoterminal(payload, network_slug):
             dex = str(dex_data.get("id") or "—")
         address = str(attrs.get("address") or "")
         fee_pct = parse_fee_pct_from_name(name)
+        base_token = _gecko_token_address(rel, "base_token", network_slug)
+        quote_token = _gecko_token_address(rel, "quote_token", network_slug)
         fees_24h = (volume * fee_pct / 100.0) if (
             volume is not None and fee_pct is not None) else None
         apr_pct = (fees_24h * 365.0 / tvl * 100.0) if (
@@ -1128,10 +1137,76 @@ def normalize_geckoterminal(payload, network_slug):
             "txns_24h": txns,
             "age_days": _pool_age_days(attrs.get("pool_created_at")),
             "created_at": attrs.get("pool_created_at"),
+            "base_token": base_token,
+            "quote_token": quote_token,
+            "dex_link": gecko_dex_link(dex, network_slug, address,
+                                       base_token, quote_token, fee_pct),
+            "source_link": (f"https://www.geckoterminal.com/"
+                            f"{network_slug}/pools/{address}")
+                           if address else None,
             "link": (f"https://www.geckoterminal.com/{network_slug}"
                      f"/pools/{address}") if address else "",
         })
     return rows
+
+
+def _gecko_token_address(rel, key, network_slug):
+    """Endereço do token em relationships (id = "{rede}_{endereço}")."""
+    data = ((rel or {}).get(key) or {}).get("data") or {}
+    raw = str(data.get("id") or "")
+    prefix = f"{network_slug}_"
+    if raw.startswith(prefix):
+        return raw[len(prefix):]
+    return raw.rsplit("_", 1)[-1] if "_" in raw else ""
+
+
+def gecko_dex_link(dex, network_slug, address, base_token=None,
+                   quote_token=None, fee_pct=None):
+    """Link direto p/ a pool na DEX a partir dos dados do GeckoTerminal.
+
+    Só endereço vindo da API, nunca o nome do par. Uniswap v2/v3/v4
+    (ids variam: uniswap-v3-robinhood, uniswap_v3_polygon_pos...):
+    v3 com os dois tokens + fee padrão abre a criação de posição já
+    na pool existente; senão abre a página da pool exata em
+    explore/pools/{chain}/{endereço} (no v4, o poolId). Aerodrome/
+    Slipstream, Raydium, Meteora, Orca e Camelot: página de
+    pools/liquidez da DEX (sem deep link por pool confirmado).
+    Demais DEXes (PumpSwap, Ramses, QuickSwap, PancakeSwap, Pons,
+    Long...): None — célula vazia, só o link da fonte.
+    """
+    dex = str(dex or "").lower()
+    address = str(address or "")
+    chain = GECKO_TO_UNISWAP_CHAIN.get(str(network_slug or ""))
+    if dex.startswith("uniswap") and chain:
+        if "v3" in dex and fee_pct is not None:
+            tokens = [t for t in (base_token, quote_token)
+                      if _is_evm_address(t)
+                      and int(t, 16) != 0]
+            tick_spacing = {100: 1, 500: 10, 3000: 60, 10000: 200}
+            fee_amount = int(round(fee_pct * 10000))
+            if len(tokens) == 2 and fee_amount in tick_spacing:
+                from urllib.parse import quote
+                fee_json = quote(
+                    '{"feeAmount":%d,"tickSpacing":%d,"isDynamic":false}'
+                    % (fee_amount, tick_spacing[fee_amount]), safe="")
+                return ("https://app.uniswap.org/positions/create"
+                        f"?currencyA={tokens[0]}&currencyB={tokens[1]}"
+                        f"&chain={chain}&fee={fee_json}&step=1")
+        if _is_evm_address(address) or _is_evm_pool_id(address):
+            return (f"https://app.uniswap.org/explore/pools/"
+                    f"{chain}/{address}")
+        return None
+    if "aerodrome" in dex or "aero-slipstream" in dex:
+        return DEX_POOLS_PAGES["aerodrome"]
+    if dex.startswith("raydium"):
+        return DEX_POOLS_PAGES["raydium"]
+    if dex == "meteora" or dex.startswith("meteora-dlmm"):
+        return DEX_POOLS_PAGES["meteora"]
+    if dex.startswith("orca"):
+        return DEX_POOLS_PAGES["orca"]
+    if dex.startswith("camelot"):
+        return DEX_POOLS_PAGES["camelot-v3"]
+    return None
 
 
 def degen_metrics(row, aporte_usd):
@@ -2097,13 +2172,18 @@ def _tab_opp_degen():
         "Variação 24h": fmt_pct(r["change_24h_pct"]),
         "Idade": fmt_age(r["age_days"]),
         "Txns 24h": r["txns_24h"] if r["txns_24h"] is not None else "—",
-        "Link": r["link"],
+        "Adicionar liquidez": r.get("dex_link"),
+        "Fonte dos dados": r.get("source_link"),
     } for r in enriched]
     if pd is not None:
         st.dataframe(
             pd.DataFrame(display), width="stretch", hide_index=True,
-            column_config={"Link": st.column_config.LinkColumn(
-                "Link", display_text="abrir")})
+            column_config={
+                "Adicionar liquidez": st.column_config.LinkColumn(
+                    "Adicionar liquidez", display_text="Abrir pool ↗"),
+                "Fonte dos dados": st.column_config.LinkColumn(
+                    "Fonte dos dados", display_text="Ver fonte ↗"),
+            })
     else:
         st.table(display)
     st.caption(
@@ -2114,7 +2194,15 @@ def _tab_opp_degen():
         "(TVL + aporte), supondo fatia proporcional do TVL. Faixa "
         "concentrada pode coletar mais enquanto estiver no range, mas o "
         "IL e a queda do token podem engolir as fees em minutos. "
-        "Fonte: API pública do GeckoTerminal.")
+        "**Adicionar liquidez** abre a pool na DEX (na Uniswap v3 já "
+        "na criação de posição com tokens e fee certos; em "
+        "Aerodrome/Raydium/Meteora/Orca/Camelot abre a página de "
+        "pools da DEX p/ buscar pelo endereço; célula vazia = DEX "
+        "sem link direto confiável, use a fonte). **Fonte dos "
+        "dados** abre a pool no GeckoTerminal. Antes de conectar a "
+        "carteira ou assinar, confira rede, par, fee tier e "
+        "endereço do contrato — nome igual não significa token "
+        "igual. Fonte: API pública do GeckoTerminal.")
 
 
 def _tab_opp_correlated(data):
