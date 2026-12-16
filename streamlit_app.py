@@ -84,6 +84,10 @@ PROJECTION_DEFAULTS = {
     "projection_rate_pools_pct": 30.0,
     "projection_rate_pools_good_pct": 50.0,
 }
+# Marcas intermediárias do card fixo no topo (a meta editável entra
+# sempre como última marca, mesmo se for alterada na projeção).
+GOAL_MILESTONES_BRL = [1000.0, 2500.0, 5000.0, 10000.0, 25000.0,
+                       50000.0, 75000.0, 100000.0]
 
 BANIPOOL_API_URL = "https://banipool.com/api/v1/pools"
 BANIPOOL_CHAINS = ["todas", "solana", "polygon", "base", "arbitrum",
@@ -1110,6 +1114,52 @@ def format_months_pt(months):
 
 
 
+def projection_config(data):
+    # Configuração da projeção com os padrões completando o que
+    # ainda não foi salvo/editado pelo usuário.
+    settings = (data or {}).get("settings") or {}
+    return {key: _f(settings.get(key), default) or default
+            for key, default in PROJECTION_DEFAULTS.items()}
+
+
+def goal_card_summary(data):
+    # Números do card fixo "Caminho para os R$ 100 mil" no topo do
+    # painel (visível em todas as abas). Tudo sai dos dados atuais:
+    # patrimônio das posições ativas x câmbio do painel + ajustes da
+    # projeção salvos em settings. Nada aqui é promessa de prazo.
+    cfg = projection_config(data)
+    settings = (data or {}).get("settings") or {}
+    usd_brl = _f(settings.get("usd_brl"), DEFAULT_USD_BRL) or DEFAULT_USD_BRL
+    positions = [p for p in (data or {}).get("positions", [])
+                 if isinstance(p, dict) and p.get("active", True)]
+    patrimony_usd = sum(position_patrimony(p) for p in positions)
+    current_brl = max(patrimony_usd, 0.0) * usd_brl
+    goal = cfg["projection_goal_brl"]
+    monthly = cfg["projection_monthly_brl"]
+    milestones = [m for m in GOAL_MILESTONES_BRL if m < goal] + [goal]
+    scenarios = []
+    for label, rate in [
+            ("Tradicional bom", cfg["projection_rate_traditional_pct"]),
+            ("Pools pé no chão", cfg["projection_rate_pools_pct"]),
+            ("Pools anos bons", cfg["projection_rate_pools_good_pct"])]:
+        scenarios.append({
+            "label": label, "rate_pct": rate,
+            "months": projection_months_to_goal(current_brl, monthly,
+                                                rate, goal),
+        })
+    return {
+        "cfg": cfg, "usd_brl": usd_brl,
+        "patrimony_usd": patrimony_usd, "current_brl": current_brl,
+        "goal_brl": goal, "monthly_brl": monthly,
+        "pct_goal": current_brl / goal * 100.0 if goal > 0 else 0.0,
+        "missing_brl": max(goal - current_brl, 0.0),
+        "milestones": milestones,
+        "next_milestone_brl": next(
+            (m for m in milestones if m > current_brl), None),
+        "scenarios": scenarios,
+    }
+
+
 def clmm_range_metrics(capital, price, range_min, range_max):
     """Métricas de uma faixa CLMM para um capital e preço dados.
 
@@ -1949,6 +1999,126 @@ def _position_form_fields(prefix, pos=None):
     }
 
 
+def _fmt_goal_milestone(value):
+    if value >= 1000 and float(value).is_integer() and value % 1000 == 0:
+        return f"R$ {value / 1000:.0f} mil"
+    return fmt_brl(value)
+
+
+def _render_goal_header_card(data):
+    # Card de incentivo no canto superior direito, acima das abas:
+    # por ficar fora das abas, continua visível em qualquer uma
+    # delas. Atualiza sozinho com patrimônio, câmbio e os ajustes
+    # da projeção (aba Meta & Coletas). Cenários ilustrativos.
+    s = goal_card_summary(data)
+    current, goal, pct = s["current_brl"], s["goal_brl"], s["pct_goal"]
+    trad, pools, good = s["scenarios"]
+    bar_pct = min(max(pct, 0.0), 100.0)
+    # Largura mínima só para o preenchimento ser visível no começo;
+    # o percentual escrito ao lado é sempre o exato.
+    bar_width = max(bar_pct, 1.5) if current > 0 else 0.0
+    next_milestone = s["next_milestone_brl"]
+    if next_milestone:
+        next_value = fmt_brl(next_milestone)
+        next_sub = f"faltam {fmt_brl(next_milestone - current)}"
+    else:
+        next_value, next_sub = "🏁 Meta atingida", "hora da próxima meta"
+    if pct >= 100:
+        incentive = "Meta atingida. Agora é proteger, coletar e mirar a próxima."
+    elif pct < 1:
+        incentive = ("O primeiro 1% é o mais lento — é aqui que a "
+                     "constância vence.")
+    else:
+        incentive = ("Cada aporte e cada taxa reinvestida empurram a "
+                     "estrela para a direita.")
+    milestone_chips = []
+    for mark in s["milestones"]:
+        if mark <= current:
+            icon, color = "●", "#3ddc84"
+        elif mark == next_milestone:
+            icon, color = "◉", "#ffd166"
+        else:
+            icon, color = "○", "#8b919e"
+        milestone_chips.append(
+            f"<span style='color:{color};white-space:nowrap'>"
+            f"{icon} {_fmt_goal_milestone(mark)}</span>")
+    mini_box = ("background:rgba(255,255,255,0.05);"
+                "border:1px solid rgba(255,255,255,0.10);"
+                "border-radius:10px;padding:8px 10px")
+    mini_label = ("font-size:0.72rem;letter-spacing:0.04em;"
+                  "text-transform:uppercase;color:#aeb4c0")
+    mini_value = "font-size:1.02rem;font-weight:700;color:#ffffff"
+    mini_sub = "font-size:0.78rem;color:#c9ccd4"
+    st.markdown(f"""
+    <div style='background:linear-gradient(135deg,#14261d,#1e2129 55%,#262a33);
+                border:1px solid #2f6f4e;border-radius:16px;
+                padding:16px 18px 14px;
+                box-shadow:0 8px 24px rgba(0,0,0,0.35);color:#fafafa'>
+      <div style='display:flex;justify-content:space-between;
+                  align-items:flex-start;gap:12px;flex-wrap:wrap'>
+        <div>
+          <div style='font-size:1.18rem;font-weight:800;line-height:1.2'>
+            🏁 Caminho para os {fmt_brl(goal)}</div>
+          <div style='font-size:0.85rem;color:#c9ccd4;margin-top:2px'>
+            ⭐ Você está aqui · patrimônio nas pools</div>
+        </div>
+        <div style='background:#d7f0e0;color:#0a5c2e;font-weight:800;
+                    border-radius:999px;padding:4px 12px;
+                    font-size:0.95rem;white-space:nowrap'>
+          {fmt_pct(pct, 2)} da meta</div>
+      </div>
+      <div style='display:flex;justify-content:space-between;
+                  align-items:baseline;gap:12px;flex-wrap:wrap;
+                  margin-top:10px'>
+        <div style='font-size:1.9rem;font-weight:800;line-height:1.1'>
+          {fmt_brl(current)}</div>
+        <div style='font-size:0.9rem;color:#c9ccd4;text-align:right'>
+          faltam <b style='color:#ffffff'>{fmt_brl(s["missing_brl"])}</b><br>
+          {fmt_usd(s["patrimony_usd"])} × câmbio {s["usd_brl"]:.2f}</div>
+      </div>
+      <div title='{fmt_pct(pct, 2)} da meta'
+           style='height:10px;background:#10131a;border-radius:999px;
+                  border:1px solid rgba(255,255,255,0.12);
+                  margin-top:10px;overflow:hidden'>
+        <div style='height:100%;width:{bar_width:.2f}%;
+                    background:linear-gradient(90deg,#2fbf71,#ffd166);
+                    border-radius:999px'></div>
+      </div>
+      <div style='display:flex;gap:10px;flex-wrap:wrap;
+                  font-size:0.78rem;margin-top:8px'>
+        {"".join(milestone_chips)}
+      </div>
+      <div style='display:grid;
+                  grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+                  gap:8px;margin-top:12px'>
+        <div style='{mini_box}'>
+          <div style='{mini_label}'>🎯 Próxima marca</div>
+          <div style='{mini_value}'>{next_value}</div>
+          <div style='{mini_sub}'>{next_sub}</div>
+        </div>
+        <div style='{mini_box}'>
+          <div style='{mini_label}'>💪 Aporte do plano</div>
+          <div style='{mini_value}'>{fmt_brl(s["monthly_brl"])}/mês</div>
+          <div style='{mini_sub}'>+ reinvestir as taxas coletadas</div>
+        </div>
+        <div style='{mini_box}'>
+          <div style='{mini_label}'>⏳ Prazo estimado</div>
+          <div style='{mini_value}'>
+            Pools {pools["rate_pct"]:.0f}%: {format_months_pt(pools["months"])}</div>
+          <div style='{mini_sub}'>
+            anos bons {good["rate_pct"]:.0f}%: {format_months_pt(good["months"])}</div>
+        </div>
+      </div>
+      <div style='margin-top:12px;font-size:0.92rem;font-weight:700;
+                  color:#ffd166'>{incentive}</div>
+      <div style='margin-top:4px;font-size:0.76rem;color:#aeb4c0'>
+        Tradicional {trad["rate_pct"]:.0f}%: {format_months_pt(trad["months"])}
+        a partir de hoje · cenário ilustrativo, sem garantia ·
+        atualiza com patrimônio, câmbio e ajustes da projeção.</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+
 def _projection_section(data, total_patrimony_usd, usd_brl):
     """Projeção 'Caminho para os R$ 100 mil' na aba Meta & Coletas.
 
@@ -1957,9 +2127,7 @@ def _projection_section(data, total_patrimony_usd, usd_brl):
     (2) a partir do patrimônio atual nas pools, convertido pelo
     câmbio do painel. Cenários ilustrativos, sem garantia.
     """
-    settings = data["settings"]
-    cfg = {key: _f(settings.get(key), default) or default
-           for key, default in PROJECTION_DEFAULTS.items()}
+    cfg = projection_config(data)
     initial = cfg["projection_initial_brl"]
     monthly = cfg["projection_monthly_brl"]
     goal = cfg["projection_goal_brl"]
@@ -2919,10 +3087,20 @@ def main():
                  "Nada foi sobrescrito.")
         return
 
-    st.title("💧 DeFi Liquidity Manager")
-    st.caption("Coleta de taxas em pools de liquidez · dados em "
+    # Cabeçalho em duas colunas: título à esquerda e card da meta
+    # dos R$ 100 mil à direita, acima das abas — assim o card fica
+    # visível em todas elas (Meta & Coletas, Posições, etc.).
+    head_left, head_right = st.columns([1.05, 1.0],
+                                       vertical_alignment="center")
+    with head_left:
+        st.title("💧 DeFi Liquidity Manager")
+        st.markdown("🎯 **Escada de taxas:** R$ 1 → 2 → 3 → 5 → 10/dia, "
+                    "coletando e reinvestindo.")
+        st.caption("Coleta de taxas em pools de liquidez · dados em "
                f"{storage_label()} · nunca informe seed phrase/chave "
                "privada de carteira aqui.")
+    with head_right:
+        _render_goal_header_card(data)
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
         "🎯 Meta & Coletas", "📊 Posições", "🧾 Movimentações",
         "🔎 Oportunidades", "🧮 Simulador de Faixa"])
