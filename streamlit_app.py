@@ -4,7 +4,8 @@ DeFi Liquidity Manager — painel de pools de liquidez (Streamlit).
 Foco: acompanhar coleta de taxas rumo à escada de metas
 (R$ 1 → 2 → 3 → 5 → 10/dia), posições CLMM/AMM, movimentações,
 oportunidades em três camadas (Base/BaniPool, Pares Correlacionados/
-DefiLlama e Radar Degen/GeckoTerminal) e simulação de faixa de preço.
+DefiLlama e Radar Degen/GeckoTerminal), simulação de faixa, guia
+de análise com checklist, pools favoritas e plataformas de apoio.
 
 Segurança:
 - Nenhuma seed phrase/chave privada de carteira é usada ou pedida.
@@ -21,6 +22,7 @@ Segurança:
 """
 
 import csv
+import html
 import hashlib
 import hmac
 import io
@@ -88,6 +90,396 @@ PROJECTION_DEFAULTS = {
 # sempre como última marca, mesmo se for alterada na projeção).
 GOAL_MILESTONES_BRL = [1000.0, 2500.0, 5000.0, 10000.0, 25000.0,
                        50000.0, 75000.0, 100000.0]
+
+
+# ----------------------------------------------------------------------
+# Guia de Análise, Favoritas e Plataformas (2026-12-15)
+# ----------------------------------------------------------------------
+# Tiago pediu o processo de avaliação (o mesmo usado na CHUMP) dentro
+# do painel, para não precisar caçar no histórico da conversa. As
+# etapas abaixo são a sequência completa, em linguagem simples; o
+# checklist da aba Guia usa os mesmos ids e pode ser salvo numa pool
+# favorita para retomar o estudo depois.
+
+FAVORITE_STATUSES = ["estudando", "aprovada p/ teste", "observando",
+                     "descartada"]
+FAVORITE_SOURCES = {
+    "manual": "cadastro manual",
+    "base": "Oportunidades · Base (BaniPool)",
+    "correlacionadas": "Oportunidades · Pares Correlacionados (DefiLlama)",
+    "degen": "Oportunidades · Radar Degen (GeckoTerminal)",
+}
+
+GUIDE_STEPS = [
+    {
+        "id": "identificar", "icon": "🔎", "short": "Pool exata",
+        "title": "Identificar a pool exata",
+        "where": "Link da pool na DEX + fonte (BaniPool/GeckoTerminal/"
+                 "DexScreener) + explorador da rede",
+        "do": "Anote rede, DEX, par, fee tier, endereço da pool e "
+              "contrato do token. Confira os primeiros e últimos "
+              "caracteres do contrato na tela da DEX.",
+        "ok": "Todos os identificadores batem entre a fonte, a DEX e "
+              "o explorador; é a pool com liquidez/volume de verdade "
+              "(a principal do token).",
+        "alert": "Só o nome/ticker bate. Token cópia tem o mesmo nome "
+                 "e pool vazia — nome igual não prova nada.",
+    },
+    {
+        "id": "grafico", "icon": "📈", "short": "Gráfico/momento",
+        "title": "Gráfico e momento de entrada",
+        "where": "DexScreener ou GeckoTerminal (gráfico da pool)",
+        "do": "Olhe a idade da pool, o caminho do preço (base, subida, "
+              "queda) e onde o preço está em relação aos topos e "
+              "fundos recentes.",
+        "ok": "Preço formando base ou recuado de um topo, com "
+              "negociação contínua — não é o primeiro candle de uma "
+              "pool recém-criada.",
+        "alert": "Preço esticado no topo após multiplicar em horas, "
+                 "ou queda livre sem sinal de fundo. Entrar aí é "
+                 "comprar o token no ponto mais caro.",
+    },
+    {
+        "id": "atividade", "icon": "🌊", "short": "Volume/liquidez",
+        "title": "Volume, liquidez e quem está negociando",
+        "where": "DexScreener/GeckoTerminal (liquidez, volume, "
+                 "transações, makers/traders únicos) e aba "
+                 "Oportunidades do painel",
+        "do": "Compare volume 24h com a liquidez (TVL): fee boa vem "
+              "de volume alto em relação ao tamanho da pool. Veja "
+              "transações E traders únicos, não só um dos dois.",
+        "ok": "Volume consistente em relação ao TVL, liquidez de "
+              "saída suficiente para o seu tamanho e muitos traders "
+              "diferentes negociando.",
+        "alert": "Muitas transações com poucos traders únicos (pode "
+                 "ser bot/wash trading inflando o volume), liquidez "
+                 "minúscula ou volume que apareceu do nada. Foi o "
+                 "ponto de atenção da CHUMP: 996 transações, só 142 "
+                 "traders únicos.",
+    },
+    {
+        "id": "contrato", "icon": "🛡️", "short": "Risco do contrato",
+        "title": "Risco do contrato (pode travar o token?)",
+        "where": "Explorador da rede (contrato e holders) + fonte da "
+                 "pool; na dúvida, conferir com o Muse antes",
+        "do": "Verifique se o contrato pode pausar/bloquear "
+              "transferências, criar tokens novos (mint), ter "
+              "blacklist ou funcionar como honeypot (compra, mas não "
+              "vende). Olhe a concentração: quantos % estão nas "
+              "maiores carteiras.",
+        "ok": "Sem poderes de travar o token, sem mint livre e "
+              "holders razoavelmente distribuídos.",
+        "alert": "Qualquer poder de pausar/bloquear/mintar ou uma "
+                 "carteira com fatia enorme. Foi o que reprovou a "
+                 "BONER: APR altíssimo não compensa o risco de o "
+                 "token ficar preso.",
+    },
+    {
+        "id": "fees_reais", "icon": "🧮", "short": "Fees p/ seu aporte",
+        "title": "Traduzir o APR de vitrine para o seu aporte",
+        "where": "Aba Oportunidades do painel (fees/dia p/ seu "
+                 "aporte) + Poolfish/Metrix para conferir",
+        "do": "Converta o APR em fees/dia estimadas para o valor que "
+              "você realmente vai colocar, já contando que seu "
+              "dinheiro dilui a pool (sua fatia = aporte ÷ "
+              "(TVL + aporte)). Desconte mentalmente: tempo fora da "
+              "faixa sem coletar, impermanent loss/queda do token e "
+              "custos de montar, coletar e desmontar.",
+        "ok": "As fees/dia estimadas pagam os custos de entrada e "
+              "saída em poucos dias e fazem sentido para a sua "
+              "escada de metas (R$ 1 → 2 → 3 → 5 → 10/dia).",
+        "alert": "APR de milhares de % que vira centavos para o seu "
+                 "aporte, ou que só existe anualizando um único dia "
+                 "anormal de volume.",
+    },
+    {
+        "id": "faixa", "icon": "🎯", "short": "Faixa e fee tier",
+        "title": "Faixa de preço e fee tier",
+        "where": "Simulador de Faixa do painel + tela da DEX",
+        "do": "Escolha o fee tier da pool existente (não crie uma "
+              "pool nova sem querer) e a largura da faixa: estreita "
+              "coleta mais por dia, mas sai do range rápido; larga "
+              "coleta menos e aguenta mais movimento. Pense no que "
+              "acontece fora da faixa dos dois lados: acima, você "
+              "fica 100% no ativo estável; abaixo, 100% no token "
+              "que caiu.",
+        "ok": "Faixa compatível com a volatilidade do par e com o "
+              "tempo que você consegue acompanhar (ex.: na degen, "
+              "faixa ampla tipo -50%/+100%).",
+        "alert": "Faixa estreita em token que anda 30% num dia, ou "
+                 "clicar num atalho de estratégia da DEX que "
+                 "sobrescreve a faixa combinada sem você perceber.",
+    },
+    {
+        "id": "rota", "icon": "🛣️", "short": "Rota e custos",
+        "title": "Rota do dinheiro e custos totais",
+        "where": "Onde o dinheiro está hoje (corretora/carteira) + "
+                 "DEX da rede destino",
+        "do": "Desenhe o caminho: onde o dinheiro está, se precisa "
+              "de bridge, qual token paga o gas na rede destino e "
+              "quanto custam swap + bridge + gas de montar e, "
+              "depois, de desmontar. Mesmo endereço em redes "
+              "diferentes são saldos separados.",
+        "ok": "Rota simples, gas reservado na rede destino e custo "
+              "total pequeno em relação ao aporte e às fees "
+              "esperadas.",
+        "alert": "Bridge/swap comendo uma fatia grande do teste, ou "
+                 "chegar na rede sem o token do gas para sair.",
+    },
+    {
+        "id": "tamanho", "icon": "⚖️", "short": "Tamanho do teste",
+        "title": "Tamanho do teste e capital por faixa de risco",
+        "where": "Sua escada de metas e o capital separado de cada "
+                 "camada (base, correlacionada, degen)",
+        "do": "Defina o valor antes de abrir: pool estabelecida pode "
+              "receber o aporte planejado; pool extrema/degen só "
+              "com o menor valor possível, do capital separado que "
+              "você aceita perder inteiro.",
+        "ok": "Valor definido, dentro da camada certa e sem "
+              "comprometer o dinheiro das outras posições.",
+        "alert": "Aumentar o valor no impulso porque o APR da tela é "
+                 "bonito, ou usar dinheiro da base numa pool degen.",
+    },
+    {
+        "id": "gatilhos", "icon": "🚦", "short": "Gatilhos de saída",
+        "title": "Gatilhos definidos antes de entrar",
+        "where": "Anote nas notas da favorita, antes de assinar",
+        "do": "Combine consigo mesmo: coletar fees com frequência "
+              "(fee não coletada continua exposta à queda do "
+              "token), o que faz você fechar (volume desabou, saiu "
+              "da faixa e não volta, liquidez sumindo) e a zona de "
+              "reentrada se fechar no topo.",
+        "ok": "Coleta, saída e reentrada têm critério escrito antes "
+              "da emoção do preço mexendo.",
+        "alert": "Sair da faixa por cima e reabrir comprando o token "
+                 "no topo por medo de ficar de fora — foi o que "
+                 "você evitou na CHUMP ao encerrar e deixar no radar.",
+    },
+    {
+        "id": "registrar", "icon": "📒", "short": "Registrar/monitorar",
+        "title": "Registrar no painel e monitorar",
+        "where": "Abas Posições e Movimentações deste painel",
+        "do": "Ao abrir, registre rede, DEX, par, fee tier, faixa, "
+              "capital, valores e o número público da posição "
+              "(NFT), que serve para monitoramento somente leitura "
+              "e não dá acesso à carteira. Coletas e fechamento "
+              "entram nas Movimentações.",
+        "ok": "Posição registrada com custo base certo e conferência "
+              "de manhã e à noite de olho na faixa.",
+        "alert": "Posição aberta sem registro: sem custo base, o "
+                 "lucro real vira chute e a declaração futura "
+                 "também.",
+    },
+]
+GUIDE_STEP_IDS = [step["id"] for step in GUIDE_STEPS]
+
+# Sinais que, sozinhos, reprovam a entrada no checklist do Guia.
+GUIDE_CRITICAL_ALERTS = [
+    ("contrato_trava",
+     "Contrato pode pausar/bloquear transferência, mintar, ter "
+     "blacklist ou honeypot"),
+    ("nao_confirmei",
+     "Não confirmei a pool exata (rede, contrato e fee tier) — só "
+     "o nome bate"),
+    ("liquidez_saida",
+     "Liquidez de saída minúscula ou sumindo (posso ficar preso)"),
+    ("volume_concentrado",
+     "Volume concentrado: muitas transações e poucos traders "
+     "únicos (suspeita de bot/wash)"),
+    ("topo_esticado",
+     "Preço esticado no topo, sem base — eu entraria comprando no "
+     "ponto mais caro"),
+    ("custos_comem",
+     "Custos de rota/montar/desmontar comem as fees esperadas"),
+    ("capital_errado",
+     "Valor maior do que aceito perder ou fora do capital separado "
+     "da camada de risco"),
+]
+GUIDE_ALERT_IDS = [alert_id for alert_id, _ in GUIDE_CRITICAL_ALERTS]
+
+# Plataformas de apoio, agrupadas pela função no fluxo de análise.
+# Links conferidos em 2026-12-15. Análise é só leitura: conectar
+# carteira, só na DEX oficial conferida, na hora de executar.
+PLATFORMS = [
+    ("1 · Descobrir e filtrar pools", [
+        {
+            "name": "BaniPool", "url": "https://banipool.com/pools",
+            "step": "Etapas 1, 3 e 5 do Guia",
+            "serve": "Filtro feito para quem provê liquidez: lista "
+                     "pools por rede e protocolo com TVL, volume, "
+                     "fee tier e fee APR. É a fonte da seção Base "
+                     "da aba Oportunidades deste painel.",
+            "look": "Protocolo e fee tier certos, TVL, volume 24h, "
+                    "fee APR e o endereço da pool (nativePoolKey) "
+                    "para conferir na DEX.",
+            "care": "Pode ficar fora do ar (aconteceu com você). Se "
+                    "cair, use GeckoTerminal/DexScreener para "
+                    "gráfico e atividade e a DefiLlama para "
+                    "histórico, e volte depois. APR é foto de 24h "
+                    "anualizada, não promessa.",
+        },
+        {
+            "name": "DefiLlama Yields",
+            "url": "https://defillama.com/yields",
+            "step": "Etapas 3 e 5 do Guia",
+            "serve": "Histórico de APY das pools e filtro de pares "
+                     "correlacionados (sem IL, sem stablecoin). É a "
+                     "fonte da seção Pares Correlacionados do "
+                     "painel.",
+            "look": "APY base (fees) separado do APY reward "
+                    "(incentivo temporário), APY de 7/30 dias para "
+                    "não julgar por um dia só, TVL e volume.",
+            "care": "Não traz o endereço da pool, só os tokens — por "
+                    "isso o link de adicionar liquidez nem sempre é "
+                    "direto. APY alto puxado por reward some quando "
+                    "o incentivo acaba.",
+        },
+        {
+            "name": "GeckoTerminal",
+            "url": "https://www.geckoterminal.com/",
+            "step": "Etapas 1, 2, 3 e 5 do Guia",
+            "serve": "Pools pequenas e novas de muitas redes, com "
+                     "gráfico, transações e idade da pool. É a "
+                     "fonte do Radar Degen do painel.",
+            "look": "Liquidez, volume 24h, transações, variação de "
+                    "preço, idade da pool e o endereço exato para "
+                    "abrir na DEX.",
+            "care": "Pool pequena mostra APR gigante por aritmética "
+                    "(TVL minúsculo), não por qualidade. Fee "
+                    "dinâmica/hook pode nem aparecer no nome.",
+        },
+    ]),
+    ("2 · Gráfico e atividade do token", [
+        {
+            "name": "DexScreener", "url": "https://dexscreener.com/",
+            "step": "Etapas 1, 2 e 3 do Guia",
+            "serve": "Gráfico ao vivo do par, preço, liquidez, "
+                     "volume, transações e makers (traders únicos). "
+                     "É a sua tela de leitura do momento do token.",
+            "look": "Formato do gráfico (base ou topo esticado), "
+                    "liquidez, volume, transações vs makers, idade "
+                    "do par, FDV/market cap e se aquela é a pool "
+                    "principal do token.",
+            "care": "Foco em trading, não em LP: não mostra fee tier "
+                    "nem sua faixa, e destaque/trending pode ser "
+                    "pago pelo projeto. Gráfico bonito não prova "
+                    "contrato seguro.",
+        },
+    ]),
+    ("3 · Simular faixa e projetar fees", [
+        {
+            "name": "Poolfish (antes Uniswap.fish)",
+            "url": "https://www.uniswap.fish/",
+            "step": "Etapas 5 e 6 do Guia",
+            "serve": "Estimativa rápida de fees/APR e impermanent "
+                     "loss para uma faixa Uniswap V3, além da lista "
+                     "de pools. Foi incorporada à Metrix Finance "
+                     "em agosto de 2026: as tabelas seguem no "
+                     "uniswap.fish com dados da Metrix e as "
+                     "calculadoras abrem na Metrix.",
+            "look": "Fees estimadas para o seu depósito e a sua "
+                    "faixa, e quanto do pool seria seu.",
+            "care": "Estimativa a partir do volume recente: se o "
+                    "volume cair ou o preço sair da faixa, o número "
+                    "não se realiza. Não precisa assinar nada para "
+                    "o nosso fluxo.",
+        },
+        {
+            "name": "Metrix Finance", "url": "https://metrix.finance/",
+            "step": "Etapas 5 e 6 do Guia",
+            "serve": "Backtest da faixa no histórico real da pool: "
+                     "você escolhe faixa e período e vê o que ela "
+                     "teria rendido, com impermanent loss incluído. "
+                     "Cobre Uniswap V3/V4 e várias DEX/redes e "
+                     "acompanha posições.",
+            "look": "Se a faixa teria ficado dentro do preço, fees "
+                    "no período, IL e comparação com simplesmente "
+                    "segurar os tokens.",
+            "care": "Passado não garante futuro, e parte das "
+                    "funções é paga (pode pedir conta gratuita). "
+                    "Você não precisa assinar nada para o nosso "
+                    "fluxo — o painel já traduz o APR para o seu "
+                    "aporte.",
+        },
+    ]),
+    ("4 · Confirmar e executar na DEX", [
+        {
+            "name": "Uniswap", "url": "https://app.uniswap.org/",
+            "step": "Etapas 1, 6, 7 e 9 do Guia",
+            "serve": "Onde suas posições de Polygon e Robinhood "
+                     "Chain vivem: confirmar fee tier, faixa, "
+                     "valores dos dois lados, coletar e fechar.",
+            "look": "Rede certa no topo, contrato do token "
+                    "(começo/fim), fee tier da pool existente, "
+                    "faixa digitada e valores pedidos de cada lado "
+                    "antes de assinar.",
+            "care": "Só conecte a carteira no endereço oficial "
+                    "conferido. Atalhos de estratégia de preço "
+                    "sobrescrevem a faixa digitada; o padrão V4 pode "
+                    "criar pool nova e vazia em vez de usar a V3 "
+                    "existente.",
+        },
+        {
+            "name": "Raydium",
+            "url": "https://raydium.io/liquidity-pools/",
+            "step": "Etapas 1, 6, 7 e 9 do Guia",
+            "serve": "Onde sua posição SOL/USDC da Solana vive "
+                     "(CLMM): conferir faixa, pending yield, "
+                     "coletar (Harvest) e fechar.",
+            "look": "Pool CLMM certa e fee tier, preço dentro da "
+                    "faixa, pending yield acumulado e saldo fora da "
+                    "pool para gas.",
+            "care": "Só conecte a carteira no endereço oficial "
+                    "conferido. Valor exibido em portfólio pode "
+                    "usar preço defasado — o que vale é a cotação "
+                    "da pool na hora de trocar.",
+        },
+    ]),
+    ("5 · Contrato, holders e transações (exploradores)", [
+        {
+            "name": "PolygonScan", "url": "https://polygonscan.com/",
+            "step": "Etapas 1 e 4 do Guia",
+            "serve": "Explorador da Polygon: contrato do token, "
+                     "holders, transações e o NFT da sua posição.",
+            "look": "Contrato verificado, distribuição de holders, "
+                    "funções de pausa/mint/blacklist no código e "
+                    "histórico de transferências.",
+            "care": "Contrato verificado só significa que o código "
+                    "publicado bate com o implantado — não é "
+                    "auditoria nem selo de segurança.",
+        },
+        {
+            "name": "Solscan + Solana Explorer",
+            "url": "https://solscan.io/",
+            "step": "Etapas 1 e 4 do Guia",
+            "serve": "Exploradores da Solana (Solscan e o oficial "
+                     "explorer.solana.com): token, holders, "
+                     "transações e autoridades do mint/freeze.",
+            "look": "Quem pode criar tokens (mint authority) ou "
+                    "congelar contas (freeze authority), holders "
+                    "concentrados e idade do token.",
+            "care": "Na Solana o risco mora nas autoridades do "
+                    "token: mint/freeze ativos nas mãos de uma "
+                    "carteira são sinal de alerta, mesmo com gráfico "
+                    "bonito.",
+        },
+        {
+            "name": "Robinhood Chain Explorer (Blockscout)",
+            "url": "https://robinhoodchain.blockscout.com/",
+            "step": "Etapas 1 e 4 do Guia",
+            "serve": "Explorador oficial da Robinhood Chain "
+                     "(chain ID 4663): contrato do token, holders, "
+                     "transações e o NFT da posição degen.",
+            "look": "Contrato conferido pelo endereço exato, "
+                    "holders, funções de pausa/bloqueio/mint e se o "
+                    "dono renunciou ao contrato.",
+            "care": "Rede nova atrai site cópia: use só este "
+                    "endereço oficial. Explorador pedindo para "
+                    "assinar transação não é explorador — feche a "
+                    "página.",
+        },
+    ]),
+]
 
 BANIPOOL_API_URL = "https://banipool.com/api/v1/pools"
 BANIPOOL_CHAINS = ["todas", "solana", "polygon", "base", "arbitrum",
@@ -671,6 +1063,7 @@ def seed_data():
     data = {
         "positions": [position, chump, sol],
         "movements": movements,
+        "favorites": [],
         "settings": {"goal_brl_per_day": 1.0, "usd_brl": DEFAULT_USD_BRL,
                      **PROJECTION_DEFAULTS,
                      "seeded_positions": [CHUMP_NFT_ID, SOL_POSITION_MARKER]},
@@ -737,6 +1130,194 @@ def normalize_movement(raw):
     }
 
 
+
+def _clean_url(value):
+    """Link válido p/ guardar: só http/https, sem bloquear o uso."""
+    url = str(value or "").strip()
+    if url.lower().startswith(("http://", "https://")) and " " not in url:
+        return url
+    return ""
+
+
+def normalize_favorite(raw):
+    """Padroniza uma pool favorita (estudo), preservando o checklist."""
+    raw = raw or {}
+    checklist = raw.get("checklist") if isinstance(
+        raw.get("checklist"), dict) else {}
+    done = [s for s in checklist.get("done", []) if s in GUIDE_STEP_IDS]
+    alerts = [a for a in checklist.get("alerts", [])
+              if a in GUIDE_ALERT_IDS]
+    status = raw.get("status") if raw.get("status") in FAVORITE_STATUSES \
+        else "estudando"
+    return {
+        "id": str(raw.get("id") or _new_id()),
+        "pair": str(raw.get("pair") or raw.get("name") or "").strip(),
+        "network": str(raw.get("network") or "").strip(),
+        "dex": str(raw.get("dex") or raw.get("protocol") or "").strip(),
+        "fee_tier": str(raw.get("fee_tier") or "").strip(),
+        "pool_link": _clean_url(raw.get("pool_link")),
+        "source_link": _clean_url(raw.get("source_link")),
+        "pool_address": str(raw.get("pool_address") or "").strip(),
+        "token_contract": str(raw.get("token_contract") or "").strip(),
+        "status": status,
+        "notes": str(raw.get("notes") or ""),
+        "source": raw.get("source") if raw.get("source") in FAVORITE_SOURCES
+                  else "manual",
+        "saved_at": str(raw.get("saved_at") or ""),
+        "updated_at": str(raw.get("updated_at") or ""),
+        "checklist": {"done": list(dict.fromkeys(done)),
+                      "alerts": list(dict.fromkeys(alerts))},
+    }
+
+
+def favorite_key(fav):
+    """Identidade p/ deduplicar: endereço > link > par/rede/DEX/fee."""
+    fav = normalize_favorite(fav)
+    network = fav["network"].lower()
+    if fav["pool_address"]:
+        return f"addr:{network}:{fav['pool_address'].lower()}"
+    if fav["pool_link"]:
+        return f"link:{fav['pool_link'].lower()}"
+    if fav["source_link"]:
+        return f"source:{fav['source_link'].lower()}"
+    return ("pair:" + ":".join([
+        fav["pair"].lower(), network, fav["dex"].lower(),
+        fav["fee_tier"].lower()]))
+
+
+def add_favorite(data, raw):
+    """Adiciona favorita sem duplicar. Retorna (favorita, criou?)."""
+    favorites = data.setdefault("favorites", [])
+    if not isinstance(favorites, list):
+        favorites = data["favorites"] = []
+    new = normalize_favorite(raw)
+    if not new["saved_at"]:
+        new["saved_at"] = date.today().isoformat()
+    key = favorite_key(new)
+    for existing in favorites:
+        if favorite_key(existing) == key:
+            # Já existe: só completa campos vazios, nunca duplica nem
+            # apaga checklist/notas do estudo em andamento.
+            for field in ("pair", "network", "dex", "fee_tier",
+                          "pool_link", "source_link", "pool_address",
+                          "token_contract", "notes", "saved_at"):
+                if not existing.get(field) and new.get(field):
+                    existing[field] = new[field]
+            return existing, False
+    favorites.append(new)
+    return new, True
+
+
+def favorite_from_opportunity(row, source):
+    """Monta a favorita a partir de uma linha da aba Oportunidades.
+
+    Reaproveita os links já calculados pelas funções existentes
+    (dex_link/source_link, montados só de endereço da API) — nunca
+    monta link novo só pelo nome do par.
+    """
+    row = row or {}
+    today = date.today().isoformat()
+    if source == "base":
+        apr = row.get("fee_apr")
+        notes = (f"Salva da Base (BaniPool) em {today}: TVL "
+                 f"{fmt_usd(row.get('tvl_usd'))}, volume 24h "
+                 f"{fmt_usd(row.get('volume_24h_usd'))}, fee APR "
+                 f"{fmt_pct(apr * 100.0) if apr is not None else '—'}.")
+        return normalize_favorite({
+            "pair": row.get("pool"), "network": row.get("chain"),
+            "dex": row.get("protocol"), "fee_tier": row.get("fee_tier"),
+            "pool_link": row.get("dex_link"),
+            "source_link": row.get("source_link"),
+            "pool_address": row.get("address"),
+            "token_contract": row.get("token_contract"),
+            "source": "base", "notes": notes, "saved_at": today,
+        })
+    if source == "correlacionadas":
+        notes = (f"Salva dos Pares Correlacionados (DefiLlama) em "
+                 f"{today}: TVL {fmt_usd(row.get('tvl_usd'))}, APY "
+                 f"base {fmt_pct(row.get('apy_base_pct'), 2)}, APY "
+                 f"reward {fmt_pct(row.get('apy_reward_pct'), 2)}.")
+        if row.get("pool_id"):
+            notes += f" ID na DefiLlama: {row['pool_id']}."
+        underlying = row.get("underlying_tokens") or []
+        return normalize_favorite({
+            "pair": row.get("pool"), "network": row.get("chain"),
+            "dex": row.get("project"), "fee_tier": row.get("fee_tier"),
+            "pool_link": row.get("dex_link"),
+            "source_link": row.get("source_link"),
+            "pool_address": row.get("address") or "",
+            "token_contract": row.get("token_contract")
+                              or (underlying[0] if underlying else ""),
+            "source": "correlacionadas", "notes": notes,
+            "saved_at": today,
+        })
+    # Radar Degen (GeckoTerminal)
+    slug = str(row.get("network") or "")
+    network = next((label for label, s in GECKO_NETWORKS.items()
+                    if s == slug), slug)
+    fee_pct = row.get("fee_pct")
+    notes = (f"Salva do Radar Degen (GeckoTerminal) em {today}: "
+             f"TVL {fmt_usd(row.get('tvl_usd'))}, volume 24h "
+             f"{fmt_usd(row.get('volume_24h_usd'))}, APR bruto "
+             f"{fmt_big_pct(row.get('fee_apr_pct'))}, transações 24h "
+             f"{row.get('txns_24h') if row.get('txns_24h') is not None else '—'}, "
+             f"idade {fmt_age(row.get('age_days'))}"
+             + (f", selo {row['risco']}" if row.get("risco") else "")
+             + ".")
+    return normalize_favorite({
+        "pair": row.get("pool"), "network": network,
+        "dex": row.get("dex"),
+        "fee_tier": f"{fee_pct:g}%" if fee_pct is not None else "",
+        "pool_link": row.get("dex_link"),
+        "source_link": row.get("source_link") or row.get("link"),
+        "pool_address": row.get("address"),
+        "token_contract": row.get("base_token"),
+        "source": "degen", "notes": notes, "saved_at": today,
+    })
+
+
+def checklist_verdict(done, alerts):
+    """Veredito simples do checklist do Guia de Análise."""
+    done = [s for s in (done or []) if s in GUIDE_STEP_IDS]
+    alerts = [a for a in (alerts or []) if a in GUIDE_ALERT_IDS]
+    total = len(GUIDE_STEP_IDS)
+    if alerts:
+        return {"code": "blocked", "done": len(done), "total": total,
+                "alerts": len(alerts),
+                "label": "⛔ Não entrar: há sinal de alerta crítico "
+                         "marcado. Resolva o alerta ou descarte a pool."}
+    if len(done) >= total:
+        return {"code": "ready", "done": len(done), "total": total,
+                "alerts": 0,
+                "label": "✅ Pronto para teste pequeno — conferindo o "
+                         "print da tela com o Muse antes de assinar."}
+    if done:
+        return {"code": "progress", "done": len(done), "total": total,
+                "alerts": 0,
+                "label": f"🟡 Estudo em andamento: {len(done)} de "
+                         f"{total} etapas concluídas."}
+    return {"code": "not_started", "done": 0, "total": total,
+            "alerts": 0,
+            "label": "⚪ Estudo não iniciado: siga as etapas na ordem."}
+
+
+def update_favorite_checklist(data, favorite_id, done, alerts,
+                              status=None):
+    """Salva progresso/alertas (e status) na favorita. True se achou."""
+    for fav in data.get("favorites", []) or []:
+        if fav.get("id") == favorite_id:
+            fav["checklist"] = {
+                "done": [s for s in (done or []) if s in GUIDE_STEP_IDS],
+                "alerts": [a for a in (alerts or [])
+                           if a in GUIDE_ALERT_IDS],
+            }
+            if status in FAVORITE_STATUSES:
+                fav["status"] = status
+            fav["updated_at"] = date.today().isoformat()
+            return True
+    return False
+
+
 def migrate_data(raw):
     """Converte qualquer formato conhecido para o formato atual.
 
@@ -763,6 +1344,20 @@ def migrate_data(raw):
             positions.append(normalize_position(old))
     movements = [normalize_movement(m) for m in raw.get("movements", [])
                  if isinstance(m, dict)] if isinstance(raw.get("movements"), list) else []
+    # Favoritas (2026-12-15): dados antigos sem a chave ganham lista
+    # vazia; duplicadas pela mesma identidade entram uma vez só, para
+    # rodar a migração duas vezes não duplicar nada.
+    favorites, seen_favorites = [], set()
+    if isinstance(raw.get("favorites"), list):
+        for item in raw["favorites"]:
+            if not isinstance(item, dict):
+                continue
+            fav = normalize_favorite(item)
+            key = favorite_key(fav)
+            if key in seen_favorites:
+                continue
+            seen_favorites.add(key)
+            favorites.append(fav)
     settings_raw = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
     seeded = settings_raw.get("seeded_positions")
     # Preserva qualquer outra chave já salva (não apaga edições nem
@@ -776,7 +1371,13 @@ def migrate_data(raw):
     })
     for key, default in PROJECTION_DEFAULTS.items():
         settings[key] = _f(settings_raw.get(key), default) or default
-    data = {"positions": positions, "movements": movements, "settings": settings}
+    # Chaves desconhecidas de topo são preservadas (não apaga nada
+    # que uma versão futura ou edição manual tenha guardado).
+    data = {key: value for key, value in raw.items()
+            if key not in ("positions", "wallets", "movements",
+                           "settings", "favorites")}
+    data.update({"positions": positions, "movements": movements,
+                 "settings": settings, "favorites": favorites})
     return apply_night_20261214(
         ensure_sol_position(ensure_chump_position(data)))
 
@@ -1370,6 +1971,19 @@ def normalize_banipool(payload):
                     or _is_solana_address(tail):
                 address = tail
         pair = _pair_name(pool)
+        token_contract = ""
+        assets = pool.get("assets")
+        if isinstance(assets, list):
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                candidate = str(_first(
+                    asset, ["address", "tokenAddress",
+                            "contractAddress"], ""))
+                if _is_evm_address(candidate) or \
+                        _is_solana_address(candidate):
+                    token_contract = candidate
+                    break
         rows.append({
             "pool": pair,
             "protocol": protocol,
@@ -1381,6 +1995,7 @@ def normalize_banipool(payload):
             "fee_apr": apr,
             "fees_day_per_1000": (1000.0 * apr / 365.0) if apr is not None else None,
             "address": address,
+            "token_contract": token_contract,
             "dex_link": banipool_dex_link(protocol, chain, address),
             "source_link": banipool_source_link(
                 pool, protocol, pool.get("chainRef"), address, pair,
@@ -1776,6 +2391,13 @@ def normalize_defillama_correlated(payload, chains=None, min_tvl=100_000.0):
                 apy_reward and apy_base is not None
                 and apy_reward > max(apy_base, 0.0)),
             "pool_id": str(pool.get("pool") or ""),
+            "fee_tier": str(pool.get("poolMeta") or ""),
+            "underlying_tokens": [str(t) for t in
+                                  (pool.get("underlyingTokens") or [])
+                                  if t],
+            "token_contract": next(
+                (str(t) for t in (pool.get("underlyingTokens") or [])
+                 if t), ""),
             "dex_link": defillama_dex_link(
                 project, chain, pool.get("poolMeta"),
                 pool.get("underlyingTokens")),
@@ -2621,7 +3243,7 @@ def _opp_defaults():
         st.session_state.setdefault(key, value)
 
 
-def _tab_opp_base():
+def _tab_opp_base(data):
     st.caption("Pools grandes indexadas pela BaniPool — por isso o fee APR "
                "aqui raramente passa de ~40%: TVL alto dilui o rendimento. "
                "APR de 24h projetado para um ano, sem descontar IL/custos. "
@@ -2711,9 +3333,10 @@ def _tab_opp_base():
                "dados** abre a página da pool na BaniPool. Antes de "
                "conectar a carteira ou assinar, confira rede, par, fee "
                "tier e endereço — link é conveniência, não recomendação.")
+    _render_save_favorite(data, rows, "base", "opp_base")
 
 
-def _tab_opp_degen():
+def _tab_opp_degen(data):
     st.warning(
         "⚠️ **Radar Degen:** APR de milhares de % é aritmética de TVL "
         "minúsculo (volume × fee × 365 ÷ TVL), anualizando só 24h. O token "
@@ -2843,6 +3466,7 @@ def _tab_opp_degen():
         "carteira ou assinar, confira rede, par, fee tier e "
         "endereço do contrato — nome igual não significa token "
         "igual. Fonte: API pública do GeckoTerminal.")
+    _render_save_favorite(data, enriched, "degen", "opp_degen")
 
 
 def _tab_opp_correlated(data):
@@ -2947,6 +3571,7 @@ def _tab_opp_correlated(data):
         "abre a pool na DefiLlama. Antes de conectar a carteira ou "
         "assinar, confira rede, par, fee tier e endereço — link é "
         "conveniência, não recomendação.")
+    _render_save_favorite(data, enriched, "correlacionadas", "opp_corr")
 
 
 def tab_opportunities(data):
@@ -2964,11 +3589,11 @@ def tab_opportunities(data):
         ["🟢 Base (BaniPool)", "🔵 Pares Correlacionados (DefiLlama)",
          "🔴 Radar Degen (GeckoTerminal)"])
     with sub_base:
-        _tab_opp_base()
+        _tab_opp_base(data)
     with sub_corr:
         _tab_opp_correlated(data)
     with sub_degen:
-        _tab_opp_degen()
+        _tab_opp_degen(data)
 
 
 def tab_simulator(data):
@@ -3039,6 +3664,369 @@ def tab_simulator(data):
                "Rebalancear exige fechar, ajustar tokens e reabrir (swap + gas).")
 
 
+
+# ----------------------------------------------------------------------
+# Abas Guia de Análise, Favoritas e Plataformas
+# ----------------------------------------------------------------------
+
+def _favorite_label(fav):
+    parts = [fav.get("pair") or "pool sem nome"]
+    meta = " · ".join(str(x) for x in (
+        fav.get("network"), fav.get("dex"), fav.get("fee_tier")) if x)
+    if meta:
+        parts.append(meta)
+    parts.append(fav.get("status") or "estudando")
+    return " — ".join(parts)
+
+
+def _render_save_favorite(data, rows, source, key_prefix):
+    """Seletor + botão p/ salvar uma pool exibida nos favoritos."""
+    if not rows:
+        return
+    st.markdown("**⭐ Guardar uma pool desta tabela para estudar**")
+    labels = []
+    for row in rows:
+        fav = favorite_from_opportunity(row, source)
+        labels.append(_favorite_label(fav))
+    c1, c2 = st.columns([3, 1])
+    idx = c1.selectbox(
+        "Pool exibida na tabela", range(len(rows)),
+        format_func=lambda i: f"{i + 1}. {labels[i]}",
+        key=f"{key_prefix}_fav_idx_{len(rows)}")
+    if c2.button("⭐ Salvar nos favoritos", key=f"{key_prefix}_fav_btn"):
+        fav, created = add_favorite(
+            data, favorite_from_opportunity(rows[idx], source))
+        if created:
+            save_data(data)
+            st.success(f"⭐ {fav['pair']} salva na aba Favoritas "
+                       f"({FAVORITE_SOURCES[source]}). Abra a aba "
+                       "⭐ Favoritas e siga o checklist do Guia.")
+        else:
+            st.warning(f"{fav['pair']} já está nos favoritos — não "
+                       "criei cópia. O estudo dela continua na aba "
+                       "⭐ Favoritas.")
+
+
+def tab_favorites(data):
+    st.subheader("⭐ Pools favoritas para estudar")
+    st.caption("Versão 15/12 · Guia + Favoritas + Plataformas. "
+               "Guarde aqui as pools que você quer estudar com calma "
+               "— salvas da aba Oportunidades ou cadastradas à mão — "
+               "com links, status, notas e o progresso do checklist "
+               "do Guia. Fica salvo nos seus dados, entre sessões.")
+    flash = st.session_state.pop("favorites_flash", None)
+    if flash:
+        st.success(flash)
+
+    with st.expander("➕ Cadastrar pool manualmente"):
+        with st.form("favorite_manual_form"):
+            c1, c2, c3 = st.columns(3)
+            pair = c1.text_input("Par / nome da pool *",
+                                 placeholder="Ex.: CHUMP/WETH")
+            network = c2.selectbox("Rede", NETWORKS)
+            dex = c3.text_input("DEX / protocolo",
+                                placeholder="Ex.: Uniswap V3")
+            c1, c2, c3 = st.columns(3)
+            fee_tier = c1.text_input("Fee tier", placeholder="Ex.: 0.3%")
+            status = c2.selectbox("Status", FAVORITE_STATUSES)
+            saved_note = c3.text_input(
+                "De onde você achou (opcional)",
+                placeholder="Ex.: DexScreener, print do grupo...")
+            pool_link = st.text_input(
+                "Link da pool na DEX (Abrir pool)",
+                placeholder="https://...")
+            source_link = st.text_input(
+                "Link da fonte/gráfico (DexScreener, GeckoTerminal...)",
+                placeholder="https://...")
+            c1, c2 = st.columns(2)
+            pool_address = c1.text_input("Endereço da pool (opcional)")
+            token_contract = c2.text_input(
+                "Contrato do token (opcional)")
+            notes = st.text_area("Notas do estudo", height=80)
+            if st.form_submit_button("⭐ Salvar favorita"):
+                if not pair.strip():
+                    st.error("Informe pelo menos o par/nome da pool.")
+                else:
+                    invalid = [name for name, url in (
+                        ("link da pool", pool_link),
+                        ("link da fonte", source_link))
+                        if url.strip() and not _clean_url(url)]
+                    full_notes = notes.strip()
+                    if saved_note.strip():
+                        full_notes = (f"Achada via: {saved_note.strip()}. "
+                                      + full_notes).strip()
+                    fav, created = add_favorite(data, {
+                        "pair": pair, "network": network, "dex": dex,
+                        "fee_tier": fee_tier, "status": status,
+                        "pool_link": pool_link,
+                        "source_link": source_link,
+                        "pool_address": pool_address,
+                        "token_contract": token_contract,
+                        "notes": full_notes, "source": "manual",
+                    })
+                    if created:
+                        save_data(data)
+                        msg = f"⭐ {fav['pair']} salva nos favoritos."
+                        if invalid:
+                            msg += (" Atenção: " + " e ".join(invalid)
+                                    + " não parecia link http/https e "
+                                      "não foi guardado.")
+                        st.session_state["favorites_flash"] = msg
+                        st.rerun()
+                    else:
+                        st.warning(f"{fav['pair']} já está nos "
+                                   "favoritos — não criei cópia.")
+
+    favorites = data.get("favorites", []) or []
+    if not favorites:
+        st.info("Nenhuma favorita ainda. Dois caminhos: na aba "
+                "**🔎 Oportunidades**, embaixo de cada tabela "
+                "(Base, Pares Correlacionados e Radar Degen), "
+                "escolha a pool e clique em **⭐ Salvar nos "
+                "favoritos**; ou cadastre à mão no formulário acima, "
+                "colando os links que você achou no DexScreener ou "
+                "em outra plataforma.")
+        return
+
+    st.markdown(f"**{len(favorites)} pool(s) guardada(s)** — o "
+                "checklist de cada uma fica na aba 🧭 Guia de Análise.")
+    for fav in favorites:
+        verdict = checklist_verdict(
+            (fav.get("checklist") or {}).get("done"),
+            (fav.get("checklist") or {}).get("alerts"))
+        with st.container(border=True):
+            st.markdown(f"### ⭐ {html.escape(fav['pair'] or 'pool')}")
+            meta = " · ".join(str(x) for x in (
+                fav.get("network"), fav.get("dex"),
+                fav.get("fee_tier")) if x)
+            origin = FAVORITE_SOURCES.get(fav.get("source"), "manual")
+            saved = fav.get("saved_at") or "—"
+            st.caption(f"{meta} · status: **{fav['status']}** · "
+                       f"salva em {saved} · origem: {origin}")
+            st.caption(f"Checklist do Guia: {verdict['done']}/"
+                       f"{verdict['total']} etapas · "
+                       f"{verdict['alerts']} alerta(s) crítico(s) — "
+                       f"{verdict['label']}")
+            link_cols = st.columns(2)
+            if fav.get("pool_link"):
+                link_cols[0].link_button("Abrir pool ↗",
+                                         fav["pool_link"])
+            if fav.get("source_link"):
+                link_cols[1].link_button("Ver fonte/gráfico ↗",
+                                         fav["source_link"])
+            if fav.get("pool_address"):
+                st.caption(f"Endereço da pool: `{fav['pool_address']}`")
+            if fav.get("token_contract"):
+                st.caption("Contrato do token: "
+                           f"`{fav['token_contract']}`")
+            fid = fav["id"]
+            c1, c2 = st.columns([1, 2])
+            new_status = c1.selectbox(
+                "Status", FAVORITE_STATUSES,
+                index=FAVORITE_STATUSES.index(fav["status"])
+                if fav["status"] in FAVORITE_STATUSES else 0,
+                key=f"fav_status_{fid}")
+            new_notes = c2.text_area(
+                "Notas", value=fav.get("notes") or "", height=80,
+                key=f"fav_notes_{fid}")
+            c1, c2, c3 = st.columns(3)
+            if c1.button("💾 Salvar status/notas",
+                         key=f"fav_save_{fid}"):
+                fav["status"] = new_status
+                fav["notes"] = new_notes
+                fav["updated_at"] = date.today().isoformat()
+                save_data(data)
+                st.session_state["favorites_flash"] = (
+                    f"💾 {fav['pair']}: status/notas salvos.")
+                st.rerun()
+            confirm = c2.checkbox("Confirmo excluir",
+                                  key=f"fav_del_confirm_{fid}")
+            if c3.button("🗑️ Excluir favorita", key=f"fav_del_{fid}"):
+                if not confirm:
+                    st.warning("Marque **Confirmo excluir** antes de "
+                               "excluir — assim não apaga sem querer.")
+                else:
+                    data["favorites"] = [
+                        f for f in favorites if f.get("id") != fid]
+                    save_data(data)
+                    st.session_state["favorites_flash"] = (
+                        f"🗑️ {fav['pair']} removida dos favoritos.")
+                    st.rerun()
+
+
+def tab_guide(data):
+    st.subheader("🧭 Guia de Análise — sequência para avaliar uma pool")
+    st.caption("Versão 15/12 · Guia + Favoritas + Plataformas. "
+               "É o mesmo processo usado na CHUMP, agora dentro do "
+               "painel: siga as etapas na ordem, sem pular a de "
+               "contrato. APR bonito não aprova pool nenhuma sozinho.")
+    boxes = []
+    for i, step in enumerate(GUIDE_STEPS, start=1):
+        boxes.append(
+            "<div style='background:#1e2129;border:1px solid #2f6f4e;"
+            "border-radius:12px;padding:10px 12px;min-width:118px;"
+            "flex:1 1 118px;text-align:center'>"
+            f"<div style='font-size:1.25rem'>{step['icon']}</div>"
+            f"<div style='font-weight:800;color:#ffd166'>{i}</div>"
+            "<div style='font-size:0.85rem;font-weight:700;"
+            f"color:#fafafa'>{html.escape(step['short'])}</div></div>")
+        if i < len(GUIDE_STEPS):
+            boxes.append(
+                "<div style='align-self:center;color:#3ddc84;"
+                "font-weight:800'>➜</div>")
+    st.markdown(
+        "<div style='display:flex;flex-wrap:wrap;gap:6px;"
+        "align-items:stretch;margin:8px 0 4px'>"
+        + "".join(boxes) + "</div>", unsafe_allow_html=True)
+    st.caption("Achou a pool → conferiu identidade, gráfico, "
+               "atividade e contrato → traduziu o APR para o seu "
+               "aporte → definiu faixa, rota, tamanho e gatilhos → "
+               "registrou e monitora. Qualquer alerta crítico no "
+               "caminho reprova a entrada.")
+
+    st.markdown("### As 10 etapas, uma por uma")
+    for i, step in enumerate(GUIDE_STEPS, start=1):
+        with st.expander(f"{i}. {step['icon']} {step['title']}"):
+            st.markdown(f"**Onde olhar:** {step['where']}")
+            st.markdown(f"**O que fazer:** {step['do']}")
+            st.markdown(f"✅ **Passa se:** {step['ok']}")
+            st.markdown(f"🚨 **Sinal de alerta:** {step['alert']}")
+
+    st.markdown("### Exemplos reais seus")
+    with st.expander("✅ CHUMP/WETH — passou no teste pequeno "
+                     "(e saiu sem perseguir o topo)"):
+        st.markdown(
+            "Na foto da análise: liquidez de ~US$ 161 mil e volume "
+            "24h de ~US$ 221 mil (volume alto em relação ao "
+            "tamanho da pool, etapa 3), mas **996 transações com "
+            "só 142 traders únicos** — sinal de atenção a "
+            "concentração/bot, então o teste foi pequeno e com "
+            "coleta frequente. Contrato triado sem "
+            "pausa/mint/blacklist/honeypot e dono renunciado "
+            "(etapa 4). Faixa ampla de **-50%/+100%** para aguentar "
+            "a volatilidade (etapa 6) e fees estimadas para o "
+            "aporte real de ~R$ 100, não para o APR de vitrine "
+            "(etapa 5). Quando rompeu a faixa por cima, você "
+            "coletou, encerrou com lucro e deixou a CHUMP só no "
+            "radar para reentrada em recuo — sem reabrir comprando "
+            "no topo (etapa 9). Rendimento passado não é promessa: "
+            "o que o exemplo ensina é o processo.")
+    with st.expander("⛔ BONER — reprovada pelo risco de contrato"):
+        st.markdown(
+            "A pool chamava atenção pelo APR, mas o contrato tinha "
+            "possibilidade de **pausar/bloquear transferências** "
+            "(etapa 4). Se o token pode ser travado, a liquidez de "
+            "saída pode virar zero e as fees não compensam. "
+            "Decisão: não entrar, mesmo com número bonito na tela. "
+            "É exatamente o alerta crítico do checklist abaixo.")
+
+    st.markdown("### ✅ Checklist da análise")
+    favorites = data.get("favorites", []) or []
+    options = ["__avulsa__"] + [f["id"] for f in favorites]
+    labels = {"__avulsa__": "Análise avulsa (não salva numa favorita)"}
+    labels.update({f["id"]: _favorite_label(f) for f in favorites})
+    target = st.selectbox(
+        "Qual pool você está analisando?", options,
+        format_func=lambda value: labels[value], key="guide_target")
+    if not favorites:
+        st.caption("Dica: salve a pool na aba ⭐ Favoritas (ou pela "
+                   "aba Oportunidades) para o progresso do checklist "
+                   "ficar guardado e você retomar o estudo depois.")
+    fav = next((f for f in favorites if f["id"] == target), None)
+    if st.session_state.get("guide_loaded_target") != target:
+        if fav is not None:
+            saved = fav.get("checklist") or {}
+            done_saved = saved.get("done") or []
+            alerts_saved = saved.get("alerts") or []
+            st.session_state["guide_status"] = fav.get("status")
+        else:
+            avulsa = st.session_state.get("guide_avulsa") or {}
+            done_saved = avulsa.get("done") or []
+            alerts_saved = avulsa.get("alerts") or []
+        for step_id in GUIDE_STEP_IDS:
+            st.session_state[f"guide_done_{step_id}"] = \
+                step_id in done_saved
+        for alert_id in GUIDE_ALERT_IDS:
+            st.session_state[f"guide_alert_{alert_id}"] = \
+                alert_id in alerts_saved
+        st.session_state["guide_loaded_target"] = target
+
+    st.markdown("**Etapas concluídas** (marque só o que você "
+                "realmente conferiu):")
+    done = []
+    for i, step in enumerate(GUIDE_STEPS, start=1):
+        if st.checkbox(f"{i}. {step['icon']} {step['title']}",
+                       key=f"guide_done_{step['id']}"):
+            done.append(step["id"])
+    st.markdown("**🚨 Sinais de alerta críticos** (qualquer um "
+                "marcado = não entrar):")
+    alerts = []
+    for alert_id, label in GUIDE_CRITICAL_ALERTS:
+        if st.checkbox(label, key=f"guide_alert_{alert_id}"):
+            alerts.append(alert_id)
+
+    verdict = checklist_verdict(done, alerts)
+    st.progress(verdict["done"] / verdict["total"] if verdict["total"]
+                else 0.0,
+                text=f"{verdict['done']} de {verdict['total']} etapas")
+    if verdict["code"] == "blocked":
+        st.error(verdict["label"])
+    elif verdict["code"] == "ready":
+        st.success(verdict["label"])
+    else:
+        st.info(verdict["label"])
+
+    if fav is not None:
+        saved = fav.get("checklist") or {}
+        if (sorted(saved.get("done") or []) != sorted(done)
+                or sorted(saved.get("alerts") or []) != sorted(alerts)):
+            update_favorite_checklist(data, fav["id"], done, alerts)
+            save_data(data)
+            st.caption("💾 Progresso e alertas salvos automaticamente "
+                       "nesta favorita.")
+        c1, c2 = st.columns([2, 1])
+        status = c1.selectbox(
+            "Status desta favorita", FAVORITE_STATUSES,
+            index=FAVORITE_STATUSES.index(fav["status"])
+            if fav["status"] in FAVORITE_STATUSES else 0,
+            key=f"guide_status_select_{target}")
+        if c2.button("💾 Salvar status", key="guide_status_btn"):
+            update_favorite_checklist(data, fav["id"], done, alerts,
+                                      status=status)
+            st.session_state["guide_status"] = status
+            save_data(data)
+            st.success(f"Status de {fav['pair']} salvo: {status}.")
+    else:
+        st.session_state["guide_avulsa"] = {"done": done,
+                                            "alerts": alerts}
+        st.caption("Análise avulsa: o progresso fica só nesta sessão "
+                   "do painel. Para guardar, salve a pool na aba "
+                   "⭐ Favoritas e selecione ela aqui.")
+
+
+def tab_platforms(data=None):
+    st.subheader("🧰 Plataformas — onde olhar cada coisa")
+    st.caption("Versão 15/12 · Guia + Favoritas + Plataformas. "
+               "Cada plataforma responde uma pergunta do fluxo de "
+               "análise. Use as de análise só para leitura, sem "
+               "conectar carteira em página não verificada; "
+               "conectar, só na DEX oficial conferida, na hora de "
+               "executar. APR de vitrine não é promessa de "
+               "rendimento.")
+    for group, platforms in PLATFORMS:
+        st.markdown(f"### {group}")
+        for platform in platforms:
+            with st.container(border=True):
+                st.markdown(f"#### {html.escape(platform['name'])}")
+                st.caption(f"Entra em: {platform['step']}")
+                st.markdown(f"**Para que serve:** {platform['serve']}")
+                st.markdown(f"**O que olhar:** {platform['look']}")
+                st.markdown(f"**Cuidado / o que ela não prova:** "
+                            f"{platform['care']}")
+                st.link_button(f"Abrir {platform['name']} ↗",
+                               platform["url"])
+
+
 def main():
     st.set_page_config(page_title="DeFi Liquidity Manager", layout="wide",
                        initial_sidebar_state="collapsed")
@@ -3096,14 +4084,17 @@ def main():
         st.title("💧 DeFi Liquidity Manager")
         st.markdown("🎯 **Escada de taxas:** R$ 1 → 2 → 3 → 5 → 10/dia, "
                     "coletando e reinvestindo.")
+        st.caption("Versão 15/12 · novas abas: 🧭 Guia de Análise · "
+                   "⭐ Favoritas · 🧰 Plataformas")
         st.caption("Coleta de taxas em pools de liquidez · dados em "
                f"{storage_label()} · nunca informe seed phrase/chave "
                "privada de carteira aqui.")
     with head_right:
         _render_goal_header_card(data)
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    (tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8) = st.tabs([
         "🎯 Meta & Coletas", "📊 Posições", "🧾 Movimentações",
-        "🔎 Oportunidades", "🧮 Simulador de Faixa"])
+        "🔎 Oportunidades", "🧮 Simulador de Faixa",
+        "🧭 Guia de Análise", "⭐ Favoritas", "🧰 Plataformas"])
     with tab1:
         tab_meta(data)
     with tab2:
@@ -3114,6 +4105,12 @@ def main():
         tab_opportunities(data)
     with tab5:
         tab_simulator(data)
+    with tab6:
+        tab_guide(data)
+    with tab7:
+        tab_favorites(data)
+    with tab8:
+        tab_platforms(data)
 
 
 if __name__ == "__main__" and st is not None:
