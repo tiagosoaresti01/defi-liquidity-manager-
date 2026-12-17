@@ -3,8 +3,9 @@ DeFi Liquidity Manager — painel de pools de liquidez (Streamlit).
 
 Foco: acompanhar coleta de taxas rumo à escada de metas
 (R$ 1 → 2 → 3 → 5 → 10/dia), posições CLMM/AMM, movimentações,
-oportunidades em três camadas (Base/BaniPool, Pares Correlacionados/
-DefiLlama e Radar Degen/GeckoTerminal), simulação de faixa, guia
+oportunidades em quatro camadas (Base/BaniPool, Pares Correlacionados/
+DefiLlama, Tokens de Ações/GeckoTerminal e Radar Degen/GeckoTerminal),
+simulação de faixa, guia
 de análise com checklist, pools favoritas e plataformas de apoio.
 
 Segurança:
@@ -108,6 +109,7 @@ FAVORITE_SOURCES = {
     "base": "Oportunidades · Base (BaniPool)",
     "correlacionadas": "Oportunidades · Pares Correlacionados (DefiLlama)",
     "degen": "Oportunidades · Radar Degen (GeckoTerminal)",
+    "acoes": "Oportunidades · Tokens de Ações (GeckoTerminal)",
 }
 
 GUIDE_STEPS = [
@@ -340,13 +342,18 @@ PLATFORMS = [
             "step": "Etapas 1, 2, 3 e 5 do Guia",
             "serve": "Pools pequenas e novas de muitas redes, com "
                      "gráfico, transações e idade da pool. É a "
-                     "fonte do Radar Degen do painel.",
+                     "fonte do Radar Degen e da seção Tokens de "
+                     "Ações do painel (busca por ticker: SPY na "
+                     "Robinhood Chain, SPYx na Solana).",
             "look": "Liquidez, volume 24h, transações, variação de "
                     "preço, idade da pool e o endereço exato para "
                     "abrir na DEX.",
             "care": "Pool pequena mostra APR gigante por aritmética "
                     "(TVL minúsculo), não por qualidade. Fee "
-                    "dinâmica/hook pode nem aparecer no nome.",
+                    "dinâmica/hook pode nem aparecer no nome. Na "
+                    "busca por ticker de ação, cópia com o mesmo "
+                    "nome aparece junto — confira o contrato/"
+                    "emissor e a liquidez antes de confiar.",
         },
     ]),
     ("2 · Gráfico e atividade do token", [
@@ -500,6 +507,42 @@ GECKO_SOURCES = {
     "Maior volume": "pools",
     "Novas pools": "new_pools",
 }
+
+# Tokens de ações/ETFs tokenizados (2026-12-16, pedido do Tiago p/
+# diversificar): lista branca de tickers conhecidos — busca por nome
+# traz cópia/golpe com o mesmo ticker, então só entra pool em que um
+# lado é exatamente o ticker da lista, o outro lado é cripto/stable
+# conhecida e o contrato do token de ação é o de maior liquidez
+# somada entre os resultados (cópia costuma ter pool vazia). Mesmo
+# assim, conferir emissor/contrato antes de qualquer entrada: nome
+# igual não garante ser o token oficial. Robinhood Chain usa o
+# ticker puro (Stock Tokens da Robinhood, pares com USDG/WETH);
+# Solana usa o sufixo "x" (xStocks da Backed, pares com USDC/SOL).
+# Selo = faixa de risco do ativo por trás, não da pool: ETF amplo/
+# ouro diversifica de verdade; MSTR é alavancada em BTC na prática
+# e NÃO é camada defensiva; SPY/QQQ são a camada defensiva.
+STOCK_TOKENS = {
+    "SPY": ("S&P 500 (ETF)", "🟢 ETF amplo"),
+    "QQQ": ("Nasdaq-100 (ETF)", "🟢 ETF amplo"),
+    "GLD": ("Ouro (ETF)", "🟢 ETF amplo"),
+    "AAPL": ("Apple", "🟡 Blue chip"),
+    "MSFT": ("Microsoft", "🟡 Blue chip"),
+    "NVDA": ("NVIDIA", "🟡 Blue chip"),
+    "GOOGL": ("Alphabet/Google", "🟡 Blue chip"),
+    "AMZN": ("Amazon", "🟡 Blue chip"),
+    "META": ("Meta", "🟡 Blue chip"),
+    "TSLA": ("Tesla", "🟠 Volátil"),
+    "COIN": ("Coinbase", "🟠 Volátil"),
+    "CRCL": ("Circle", "🟠 Volátil"),
+    "MSTR": ("MicroStrategy/Strategy", "🟠 Volátil"),
+}
+STOCK_NETWORKS = {"Robinhood Chain": "robinhood", "Solana": "solana"}
+STOCK_DEFAULT_TICKERS = ["SPY", "QQQ", "GLD", "NVDA", "AAPL",
+                         "MSFT", "MSTR", "TSLA"]
+# Outro lado do par: só cripto/stable conhecida (ação x ação fica
+# fora — a ideia é diversificar contra cripto/stable).
+STOCK_QUOTE_SYMBOLS = {"USDG", "USDC", "USDT", "WETH", "ETH", "SOL",
+                       "cbBTC", "WBTC"}
 GOAL_LADDER_BRL = [1.0, 2.0, 3.0, 5.0, 10.0]
 
 # DefiLlama Yields: API pública, sem chave. Pares correlacionados são
@@ -765,13 +808,21 @@ def ensure_sol_position(data):
 NIGHT_20261214_MARKER = "movimentacoes-noite-2026-12-14"
 POLYGON_OLD_NFT_ID = "3007702"
 POLYGON_NEW_NFT_ID = "3017083"
-CASHCAT_NFT_ID = "1820392"
+CASHCAT_NFT_ID = "1820393"
+# Número registrado por engano até 2026-12-16 (um dígito a menos):
+# apontava publicamente para outra posição (WETH/USDG 0,05%).
+# O correto, confirmado por print de Tiago no Blockscout em
+# 2026-12-16 (CASHCAT/ETH 0,3%, ticks -109680/-95820, mesma
+# carteira), é #1820393. O antigo fica só para a migração
+# reconhecer e corrigir dados já salvos sem duplicar nada.
+CASHCAT_OLD_NFT_ID = "1820392"
+CASHCAT_NFT_FIX_MARKER = "cashcat-nft-correcao-1820393"
 CASHCAT_POOL_ADDRESS = "0xd42a491087a15e5afd51feb3606066cc152d2b09"
 CASHCAT_TOKEN_ADDRESS = "0x020bfc650a365f8bb26819deaabf3e21291018b4"
 
 
 def cashcat_position(pos_id=None):
-    """Posição degen CASHCAT/WETH 0,3% aberta em 2026-12-14 (#1820392).
+    """Posição degen CASHCAT/WETH 0,3% aberta em 2026-12-14 (#1820393).
 
     capital_invested = US$ 17,68 é o envelope degen original que chegou
     à Robinhood Chain (0,01187 ETH em 2026-12-13), NÃO o depósito de
@@ -800,7 +851,7 @@ def cashcat_position(pos_id=None):
         "current_price": 0.0477,
         "opened_at": "2026-12-14",
         "wallet_address": "0x4FACC2d8B4ED56652BF2D4b9E76e9B18749baB55",
-        "notes": "NFT #1820392. Aberta em 2026-12-14 com o capital "
+        "notes": "NFT #1820393. Aberta em 2026-12-14 com o capital "
                  "degen que saiu da CHUMP: swap de 0,0075 ETH por "
                  "219,47 CASHCAT e depósito de 218,59 CASHCAT + "
                  "0,007 WETH (~US$ 20,62), faixa ampla -50%/+100% "
@@ -844,7 +895,7 @@ def apply_night_20261214(data):
       saldo fora, por isso fees_collected volta a 0 sem perda no PnL
       (somar de novo contaria duas vezes; o registro fica nas
       movimentações e no card de coletado em 30 dias).
-    - CASHCAT #1820392: nova posição degen (ver cashcat_position).
+    - CASHCAT #1820393: nova posição degen (ver cashcat_position).
     - SOL/USDC: só foto nova (valor/pending yield/preço); o saldo fora
       NÃO é sobrescrito (print mostrava US$ 2,52 vs US$ 2,60
       registrados — divergência anotada nas notas).
@@ -974,7 +1025,8 @@ def apply_night_20261214(data):
               "da posição antiga. Gas não registrado."))
 
     # --- CASHCAT: nova posição degen ---------------------------------
-    cashcat = find(CASHCAT_NFT_ID, CASHCAT_POOL_ADDRESS)
+    cashcat = find(CASHCAT_NFT_ID, CASHCAT_OLD_NFT_ID,
+                   CASHCAT_POOL_ADDRESS)
     if cashcat is None:
         cashcat = cashcat_position()
         positions.append(cashcat)
@@ -984,7 +1036,7 @@ def apply_night_20261214(data):
               "(US$ 10,38), contrato conferido 0x020b…18b4."))
     add_movement(_night_movement(
         cashcat["id"], "cashcat-abertura", "abertura", 20.62,
-        notes="Abertura CASHCAT/WETH 0,3% #1820392: 218,59 "
+        notes="Abertura CASHCAT/WETH 0,3% #1820393: 218,59 "
               "CASHCAT + 0,007 WETH (~US$ 20,62), faixa ampla "
               "-50%/+100% sobre ~US$ 0,0477. Depósito inclui lucro/"
               "fees da CHUMP reinvestidos; custo base é o envelope "
@@ -1007,6 +1059,41 @@ def apply_night_20261214(data):
     seeded.append(NIGHT_20261214_MARKER)
     if CASHCAT_NFT_ID not in seeded:
         seeded.append(CASHCAT_NFT_ID)
+    return data
+
+
+
+def apply_cashcat_nft_correction(data):
+    """Corrige o NFT da CASHCAT (#1820392 -> #1820393) uma única vez.
+
+    Dados já salvos (Supabase/portfolio.json) trazem o número errado
+    nas notas da posição e da movimentação de abertura. Esta migração
+    só troca o número nas notas e registra o marcador; não cria,
+    apaga nem altera valores de posição/movimentação, então rodar de
+    novo não duplica nada. Se Tiago excluiu a posição, nada ressuscita.
+    """
+    settings = data.setdefault("settings", {})
+    seeded = settings.get("seeded_positions")
+    if not isinstance(seeded, list):
+        seeded = []
+    settings["seeded_positions"] = seeded
+    if CASHCAT_NFT_FIX_MARKER in seeded:
+        return data
+    for pos in data.get("positions", []):
+        notes = str(pos.get("notes") or "")
+        if CASHCAT_OLD_NFT_ID in notes or CASHCAT_POOL_ADDRESS in notes:
+            pos["notes"] = notes.replace(
+                "#" + CASHCAT_OLD_NFT_ID, "#" + CASHCAT_NFT_ID)
+    for mov in data.get("movements", []):
+        notes = str(mov.get("notes") or "")
+        if CASHCAT_OLD_NFT_ID in notes:
+            mov["notes"] = notes.replace(
+                "#" + CASHCAT_OLD_NFT_ID, "#" + CASHCAT_NFT_ID)
+    # O marcador antigo em seeded_positions vira o novo, sem duplicar.
+    settings["seeded_positions"] = [
+        CASHCAT_NFT_ID if x == CASHCAT_OLD_NFT_ID else x for x in seeded]
+    if CASHCAT_NFT_FIX_MARKER not in settings["seeded_positions"]:
+        settings["seeded_positions"].append(CASHCAT_NFT_FIX_MARKER)
     return data
 
 
@@ -1070,7 +1157,8 @@ def seed_data():
     }
     # Seed do zero já nasce no estado atual (pós-noite de 2026-12-14):
     # CHUMP encerrada, Polygon na faixa nova, CASHCAT aberta.
-    return apply_night_20261214(data)
+    return apply_cashcat_nft_correction(
+        apply_night_20261214(data))
 
 
 def _f(value, default=0.0):
@@ -1251,6 +1339,30 @@ def favorite_from_opportunity(row, source):
             "source": "correlacionadas", "notes": notes,
             "saved_at": today,
         })
+    if source == "acoes":
+        notes = (f"Salva dos Tokens de Ações (GeckoTerminal) em "
+                 f"{today}: {row.get('ticker')} "
+                 f"({row.get('stock_name')}), TVL "
+                 f"{fmt_usd(row.get('tvl_usd'))}, volume 24h "
+                 f"{fmt_usd(row.get('volume_24h_usd'))}, APR bruto "
+                 f"{fmt_big_pct(row.get('fee_apr_pct'))}"
+                 + (f", selo {row['risco_acao']}"
+                    if row.get("risco_acao") else "")
+                 + ". Conferir emissor/contrato do token de ação "
+                   "e prêmio/desconto vs a ação real antes de "
+                   "entrar.")
+        fee_pct = row.get("fee_pct")
+        return normalize_favorite({
+            "pair": row.get("pool"),
+            "network": row.get("network_label") or row.get("network"),
+            "dex": row.get("dex"),
+            "fee_tier": f"{fee_pct:g}%" if fee_pct is not None else "",
+            "pool_link": row.get("dex_link"),
+            "source_link": row.get("source_link") or row.get("link"),
+            "pool_address": row.get("address"),
+            "token_contract": row.get("stock_token"),
+            "source": "acoes", "notes": notes, "saved_at": today,
+        })
     # Radar Degen (GeckoTerminal)
     slug = str(row.get("network") or "")
     network = next((label for label, s in GECKO_NETWORKS.items()
@@ -1378,8 +1490,8 @@ def migrate_data(raw):
                            "settings", "favorites")}
     data.update({"positions": positions, "movements": movements,
                  "settings": settings, "favorites": favorites})
-    return apply_night_20261214(
-        ensure_sol_position(ensure_chump_position(data)))
+    return apply_cashcat_nft_correction(apply_night_20261214(
+        ensure_sol_position(ensure_chump_position(data))))
 
 
 # ----------------------------------------------------------------------
@@ -2458,6 +2570,151 @@ if st is not None:
         ttl=600, show_spinner=False)(_cached_fetch_defillama)
 
 
+
+# ----------------------------------------------------------------------
+# Tokens de Ações (ações/ETFs tokenizados via GeckoTerminal)
+# ----------------------------------------------------------------------
+# Busca pública sem chave em /search/pools?query={ticker}&network=...
+# (verificado ao vivo em 2026-12-16 nas duas redes). A busca por
+# ticker traz cópias, então o filtro é rígido: um lado do par é
+# exatamente o ticker da lista branca (puro na Robinhood, com "x"
+# na Solana), o outro lado é cripto/stable conhecida, e só ficam
+# as pools do contrato de ação com maior liquidez somada nos
+# resultados. Isso reduz cópia, mas NÃO prova que é o token
+# oficial — conferir emissor/contrato continua obrigatório.
+# Fee tier só existe quando aparece no nome da pool (comum na
+# Robinhood/Uniswap; na Solana/Raydium o nome não traz a taxa,
+# então APR/fees ficam desconhecidos, nunca inventados). A API
+# gratuita limita ~30 req/min: busca só os tickers selecionados,
+# com cache de 10 min, e devolve resultado parcial avisando quais
+# tickers falharam (ex.: HTTP 429) em vez de quebrar a aba.
+
+def stock_token_symbol(ticker, network_slug):
+    """Símbolo do token na rede: SPY (Robinhood) / SPYx (Solana)."""
+    ticker = str(ticker or "").upper()
+    return ticker + "x" if network_slug == "solana" else ticker
+
+
+def _pair_parts(name):
+    """['MSTR', 'USDG'] de 'MSTR / USDG 0.25%' (sem o fee tier)."""
+    clean = re.sub(r"\s*\d+(?:\.\d+)?%\s*$", "", str(name or ""))
+    return [part.strip() for part in clean.split("/") if part.strip()]
+
+
+def normalize_stock_pools(payload, network_slug, ticker):
+    """Filtra a busca do GeckoTerminal p/ pools do ticker da lista.
+
+    Retorna só pools ticker x cripto/stable conhecida, do contrato
+    de ação dominante (maior liquidez somada) — cópia com o mesmo
+    nome e pool vazia fica fora.
+    """
+    ticker = str(ticker or "").upper()
+    if ticker not in STOCK_TOKENS:
+        return []
+    symbol = stock_token_symbol(ticker, network_slug)
+    name_label, tier = STOCK_TOKENS[ticker]
+    network_label = next(
+        (label for label, slug in STOCK_NETWORKS.items()
+         if slug == network_slug), network_slug)
+    candidates = []
+    for row in normalize_geckoterminal(payload, network_slug):
+        parts = _pair_parts(row.get("pool"))
+        if len(parts) != 2 or symbol not in parts:
+            continue
+        other = parts[1] if parts[0] == symbol else parts[0]
+        if other not in STOCK_QUOTE_SYMBOLS:
+            continue
+        stock_token = (row.get("base_token") if parts[0] == symbol
+                       else row.get("quote_token")) or ""
+        if not stock_token:
+            continue
+        candidates.append({**row, "ticker": ticker,
+                           "stock_name": name_label,
+                           "token_symbol": symbol,
+                           "stock_token": stock_token,
+                           "risco_acao": tier,
+                           "network_label": network_label})
+    if not candidates:
+        return []
+    liquidity_by_token = {}
+    for row in candidates:
+        liquidity_by_token[row["stock_token"]] = (
+            liquidity_by_token.get(row["stock_token"], 0.0)
+            + (row.get("tvl_usd") or 0.0))
+    dominant = max(liquidity_by_token, key=liquidity_by_token.get)
+    return [row for row in candidates
+            if row["stock_token"] == dominant]
+
+
+def stock_metrics(row, aporte_brl, usd_brl=DEFAULT_USD_BRL):
+    """Fees/dia p/ o aporte em R$, com diluição (mesma conta do
+    Radar Degen: fees24h × aporte ÷ (TVL + aporte))."""
+    rate = _f(usd_brl, DEFAULT_USD_BRL) or DEFAULT_USD_BRL
+    aporte_usd = (max(_f(aporte_brl, 0.0) or 0.0, 0.0) / rate
+                  if rate else 0.0)
+    metrics = degen_metrics(row, aporte_usd)
+    fees_usd = metrics.get("fees_day_aporte_usd")
+    metrics["fees_day_brl"] = (fees_usd * rate
+                               if fees_usd is not None else None)
+    return metrics
+
+
+def fetch_stock_tokens(network_slug, tickers):
+    """Busca pools dos tickers selecionados. Retorna (linhas,
+    tickers_que_falharam) — parcial com aviso, nunca exceção por
+    um ticker só; exceção só se nada foi obtido e houve erro."""
+    import time
+
+    import requests
+
+    headers = {"Accept": "application/json",
+               "User-Agent": "DeFiLiquidityManager/1.0"}
+    rows, failed, seen = [], [], set()
+    wanted = [t for t in (tickers or []) if t in STOCK_TOKENS]
+    for i, ticker in enumerate(wanted):
+        if i:
+            time.sleep(0.35)  # respeita o limite da API gratuita
+        query = stock_token_symbol(ticker, network_slug)
+        try:
+            resp = requests.get(
+                f"{GECKO_API_BASE}/search/pools",
+                params={"query": query, "network": network_slug,
+                        "page": 1},
+                headers=headers, timeout=20)
+            if resp.status_code != 200:
+                failed.append(f"{ticker} (HTTP {resp.status_code})")
+                if resp.status_code == 429:
+                    failed.extend(
+                        f"{t} (não consultado: limite da API)"
+                        for t in wanted[i + 1:])
+                    break
+                continue
+            found = normalize_stock_pools(resp.json(), network_slug,
+                                          ticker)
+        except Exception as exc:
+            failed.append(f"{ticker} ({exc})")
+            continue
+        for row in found:
+            key = row["address"] or row["pool"]
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+    if not rows and failed and len(failed) >= len(wanted):
+        raise RuntimeError(
+            "Não foi possível consultar o GeckoTerminal para os "
+            "tokens de ações (" + "; ".join(failed[:3]) + ").")
+    return rows, failed
+
+
+def _cached_fetch_stocks(network_slug, tickers_key):
+    return fetch_stock_tokens(network_slug, list(tickers_key))
+
+
+if st is not None:
+    _cached_fetch_stocks = st.cache_data(
+        ttl=600, show_spinner=False)(_cached_fetch_stocks)
+
+
 # ----------------------------------------------------------------------
 # Formatação
 # ----------------------------------------------------------------------
@@ -3235,6 +3492,10 @@ def _opp_defaults():
         "dg_aporte": 100.0, "dg_sort": "Fees/dia p/ seu aporte",
         "corr_chain": "todas", "corr_min_tvl": 100_000.0,
         "corr_aporte_brl": 100.0, "corr_sort": "Fees/dia p/ seu aporte",
+        "stk_network": "Robinhood Chain",
+        "stk_tickers": list(STOCK_DEFAULT_TICKERS),
+        "stk_min_tvl": 10_000.0, "stk_aporte_brl": 100.0,
+        "stk_sort": "Fees/dia p/ seu aporte",
     }
     defaults.update({k: v for k, v in
                      RISK_PRESETS[defaults["risk_preset"]].items()
@@ -3574,6 +3835,141 @@ def _tab_opp_correlated(data):
     _render_save_favorite(data, enriched, "correlacionadas", "opp_corr")
 
 
+def _tab_opp_stocks(data):
+    st.caption(
+        "Pools de ações e ETFs tokenizados pareados com cripto/stable "
+        "— camada de diversificação: o preço anda com a bolsa "
+        "americana, não com o humor do mercado cripto. Na Robinhood "
+        "Chain são os Stock Tokens (pares com USDG/WETH); na Solana, "
+        "os xStocks da Backed (SPYx, MSTRx..., pares com USDC/SOL). "
+        "SPY/QQQ/GLD são a parte defensiva; MSTR é alavancada em BTC "
+        "na prática e não diversifica contra cripto.")
+    st.warning(
+        "⚠️ **Token de ação não é a ação**: é um certificado/título "
+        "do emissor (sem voto e sem ser sócio) — além do risco da "
+        "bolsa, existe o risco do emissor e restrições por país. A "
+        "bolsa fecha no fim de semana/feriado, mas a pool negocia "
+        "24/7: pode abrir gap na segunda e o preço do token pode "
+        "desviar da ação real (prêmio/desconto). Liquidez é menor "
+        "que a de cripto grande e APR aqui é foto de 24h anualizada, "
+        "sem descontar IL. A lista é de tickers conhecidos e só "
+        "ficam pools do contrato com maior liquidez, mas **nome "
+        "igual não garante ser o token oficial** — confira "
+        "emissor e contrato antes de qualquer entrada.")
+    c1, c2, c3, c4 = st.columns(4)
+    network_label = c1.selectbox("Rede", list(STOCK_NETWORKS),
+                                 key="stk_network")
+    aporte_brl = c2.number_input("Seu aporte planejado (R$)",
+                                 min_value=0.0, step=10.0,
+                                 key="stk_aporte_brl")
+    min_tvl = c3.number_input("Liquidez mínima (US$)", min_value=0.0,
+                              step=5000.0, key="stk_min_tvl")
+    sort_by = c4.selectbox(
+        "Ordenar por",
+        ["Fees/dia p/ seu aporte", "APR bruto", "Volume 24h",
+         "Liquidez/TVL"],
+        key="stk_sort")
+    tickers = st.multiselect(
+        "Ações/ETFs da lista (cada um é uma consulta à API gratuita; "
+        "cache de 10 min)",
+        list(STOCK_TOKENS), key="stk_tickers",
+        format_func=lambda t: f"{t} — {STOCK_TOKENS[t][0]}")
+    if st.button("🔄 Atualizar tokens de ações (cache de 10 min)"):
+        _cached_fetch_stocks.clear()
+    if not tickers:
+        st.info("Selecione pelo menos uma ação/ETF da lista.")
+        return
+
+    slug = STOCK_NETWORKS[network_label]
+    try:
+        with st.spinner("Consultando o GeckoTerminal..."):
+            rows, failed = _cached_fetch_stocks(slug, tuple(tickers))
+    except Exception as exc:
+        st.error(str(exc))
+        st.markdown("Consulta manual: "
+                    f"[geckoterminal.com/{slug}/pools]"
+                    f"(https://www.geckoterminal.com/{slug}/pools) "
+                    "— busque pelo ticker (ex.: SPY ou SPYx).")
+        return
+    if failed:
+        st.warning("Não consegui consultar agora: "
+                   + "; ".join(failed)
+                   + ". A API gratuita limita as consultas por "
+                     "minuto — o resultado abaixo é parcial; "
+                     "atualize de novo em alguns minutos.")
+
+    usd_brl = (data.get("settings") or {}).get("usd_brl") \
+        or DEFAULT_USD_BRL
+    enriched = [{**r, **stock_metrics(r, aporte_brl, usd_brl)}
+                for r in rows if (r["tvl_usd"] or 0) >= min_tvl]
+    sort_keys = {"Fees/dia p/ seu aporte": "fees_day_brl",
+                 "APR bruto": "fee_apr_pct",
+                 "Volume 24h": "volume_24h_usd",
+                 "Liquidez/TVL": "tvl_usd"}
+    key = sort_keys[sort_by]
+    enriched.sort(key=lambda r: (r.get(key) is not None,
+                                 r.get(key) or 0), reverse=True)
+    if not enriched:
+        st.info("Nenhuma pool de token de ação passou nos filtros "
+                "nessa rede (GLD, por exemplo, não apareceu na "
+                "Robinhood Chain na leitura de 2026-12-16). Tente "
+                "outra rede, mais tickers ou liquidez mínima menor.")
+        return
+
+    def _brl_day(v):
+        return f"R$ {v:,.4f}" if v is not None else "—"
+
+    display = [{
+        "Faixa de risco": r["risco_acao"],
+        "Ação/ETF": f"{r['ticker']} — {r['stock_name']}",
+        "Token": r["token_symbol"],
+        "Par": r["pool"],
+        "Rede": r["network_label"],
+        "DEX": r["dex"],
+        "Fee tier": fmt_pct(r["fee_pct"], 3)
+                    if r["fee_pct"] is not None else "não informado/?",
+        "Liquidez/TVL": fmt_usd(r["tvl_usd"]),
+        "Volume 24h": fmt_usd(r["volume_24h_usd"]),
+        "Variação 24h": fmt_pct(r["change_24h_pct"]),
+        "APR bruto (24h)": fmt_big_pct(r["fee_apr_pct"]),
+        "Fees/dia p/ seu aporte": _brl_day(r["fees_day_brl"]),
+        "% da pool seria sua": fmt_pct(r["share_pct"], 4),
+        "Adicionar liquidez": r.get("dex_link"),
+        "Fonte dos dados": r.get("source_link"),
+    } for r in enriched]
+    if pd is not None:
+        st.dataframe(
+            pd.DataFrame(display), width="stretch", hide_index=True,
+            column_config={
+                "Adicionar liquidez": st.column_config.LinkColumn(
+                    "Adicionar liquidez", display_text="Abrir pool ↗"),
+                "Fonte dos dados": st.column_config.LinkColumn(
+                    "Fonte dos dados", display_text="Ver fonte ↗"),
+            })
+    else:
+        st.table(display)
+    st.caption(
+        "Como ler: **APR bruto** = volume 24h × fee × 365 ÷ TVL, só "
+        "quando o fee tier aparece no nome da pool (na Solana a "
+        "Raydium não mostra a taxa no nome, então APR/fees ficam "
+        "como desconhecidos — confira na DEX). **Fees/dia p/ seu "
+        "aporte** já desconta a diluição do seu dinheiro: fees24h × "
+        "aporte ÷ (TVL + aporte), convertido pelo câmbio do painel; "
+        "supõe manter o volume de 24h e ficar dentro da faixa, "
+        "antes de IL e custos. O selo é a faixa de risco do ativo "
+        "por trás (🟢 ETF amplo/ouro, 🟡 blue chip, 🟠 volátil), "
+        "não uma nota da pool. **Adicionar liquidez** abre a pool "
+        "na DEX a partir do endereço da API (célula vazia = sem "
+        "link direto confiável); **Fonte dos dados** abre a pool "
+        "no GeckoTerminal. Antes de conectar a carteira ou "
+        "assinar, confira rede, par, fee tier, endereço da pool e "
+        "o contrato/emissor do token de ação — cópia com o mesmo "
+        "ticker existe. Fonte: API pública do GeckoTerminal "
+        "(busca por ticker da lista branca).")
+    _render_save_favorite(data, enriched, "acoes", "opp_stocks")
+
+
+
 def tab_opportunities(data):
     st.subheader("🔎 Oportunidades de pools por faixa de risco")
     _opp_defaults()
@@ -3585,13 +3981,16 @@ def tab_opportunities(data):
                + " Escada de metas: R$ 1 → 2 → 3 → 5 → 10/dia, "
                  "diversificando entre as camadas em vez de apostar tudo "
                  "numa pool só.")
-    sub_base, sub_corr, sub_degen = st.tabs(
+    sub_base, sub_corr, sub_stocks, sub_degen = st.tabs(
         ["🟢 Base (BaniPool)", "🔵 Pares Correlacionados (DefiLlama)",
+         "📈 Tokens de Ações (ações tokenizadas)",
          "🔴 Radar Degen (GeckoTerminal)"])
     with sub_base:
         _tab_opp_base(data)
     with sub_corr:
         _tab_opp_correlated(data)
+    with sub_stocks:
+        _tab_opp_stocks(data)
     with sub_degen:
         _tab_opp_degen(data)
 
@@ -3709,7 +4108,7 @@ def _render_save_favorite(data, rows, source, key_prefix):
 
 def tab_favorites(data):
     st.subheader("⭐ Pools favoritas para estudar")
-    st.caption("Versão 15/12 · Guia + Favoritas + Plataformas. "
+    st.caption("Versão 16/12 · Guia + Favoritas + Plataformas + Tokens de Ações. "
                "Guarde aqui as pools que você quer estudar com calma "
                "— salvas da aba Oportunidades ou cadastradas à mão — "
                "com links, status, notas e o progresso do checklist "
@@ -3856,7 +4255,7 @@ def tab_favorites(data):
 
 def tab_guide(data):
     st.subheader("🧭 Guia de Análise — sequência para avaliar uma pool")
-    st.caption("Versão 15/12 · Guia + Favoritas + Plataformas. "
+    st.caption("Versão 16/12 · Guia + Favoritas + Plataformas + Tokens de Ações. "
                "É o mesmo processo usado na CHUMP, agora dentro do "
                "painel: siga as etapas na ordem, sem pular a de "
                "contrato. APR bonito não aprova pool nenhuma sozinho.")
@@ -3919,6 +4318,20 @@ def tab_guide(data):
             "saída pode virar zero e as fees não compensam. "
             "Decisão: não entrar, mesmo com número bonito na tela. "
             "É exatamente o alerta crítico do checklist abaixo.")
+
+    st.markdown("### 📈 Extra: se for token de ação/ETF")
+    st.markdown(
+        "Além das 10 etapas, confira três coisas: **(1) emissor e "
+        "contrato** — token de ação é certificado do emissor, não "
+        "a ação (sem voto); confirme que o contrato é o oficial "
+        "dele, porque cópia com o mesmo ticker existe. **(2) "
+        "Prêmio/desconto** — compare o preço do token com o da "
+        "ação/ETF real; pagar prêmio é começar atrás. **(3) "
+        "Horário da bolsa** — a bolsa fecha no fim de semana e em "
+        "feriado, mas a pool negocia 24/7: faixa apertada pode "
+        "acordar fora do range na segunda. E lembre: MSTR anda "
+        "colada no BTC (não é diversificação defensiva); SPY/QQQ/"
+        "GLD são a camada que diversifica de verdade.")
 
     st.markdown("### ✅ Checklist da análise")
     favorites = data.get("favorites", []) or []
@@ -4006,7 +4419,7 @@ def tab_guide(data):
 
 def tab_platforms(data=None):
     st.subheader("🧰 Plataformas — onde olhar cada coisa")
-    st.caption("Versão 15/12 · Guia + Favoritas + Plataformas. "
+    st.caption("Versão 16/12 · Guia + Favoritas + Plataformas + Tokens de Ações. "
                "Cada plataforma responde uma pergunta do fluxo de "
                "análise. Use as de análise só para leitura, sem "
                "conectar carteira em página não verificada; "
@@ -4084,8 +4497,9 @@ def main():
         st.title("💧 DeFi Liquidity Manager")
         st.markdown("🎯 **Escada de taxas:** R$ 1 → 2 → 3 → 5 → 10/dia, "
                     "coletando e reinvestindo.")
-        st.caption("Versão 15/12 · novas abas: 🧭 Guia de Análise · "
-                   "⭐ Favoritas · 🧰 Plataformas")
+        st.caption("Versão 16/12 · 🧭 Guia de Análise · ⭐ Favoritas "
+                   "· 🧰 Plataformas · 📈 Tokens de Ações em "
+                   "Oportunidades")
         st.caption("Coleta de taxas em pools de liquidez · dados em "
                f"{storage_label()} · nunca informe seed phrase/chave "
                "privada de carteira aqui.")
