@@ -1175,6 +1175,202 @@ def apply_cashcat_nft_correction(data):
     return data
 
 
+
+SESSION_20261225_MARKER = "sessao-aporte-2026-12-25"
+
+
+def _session_movement(pos_id, key, action, amount, fees=0.0, gas=0.0,
+                      notes=""):
+    return {
+        "id": _new_id(), "position_id": pos_id, "date": "2026-12-25",
+        "action": action, "amount_usd": amount, "fees_usd": fees,
+        "gas_usd": gas, "tx_hash": "",
+        "notes": f"[{SESSION_20261225_MARKER}:{key}] " + notes,
+    }
+
+
+def apply_session_20261225(data):
+    """Registra a sessão de aporte de 2026-12-25 uma única vez.
+
+    Idempotente pelo marcador em settings["seeded_positions"].
+    Capital final é ajustado diretamente (capital antigo + aporte
+    externo novo), então mesmo se Tiago já tiver lançado manualmente
+    o aumento da Polygon com a caixinha de sincronizar marcada, o
+    capital não soma duas vezes e a movimentação equivalente não é
+    duplicada. Fees coletadas foram reinvestidas no principal, por
+    isso fees_accumulated/fees_collected da posição ficam em 0 (o
+    histórico fica nas movimentações de coleta).
+    """
+    settings = data.setdefault("settings", {})
+    seeded = settings.get("seeded_positions")
+    if not isinstance(seeded, list):
+        seeded = []
+    settings["seeded_positions"] = seeded
+    if SESSION_20261225_MARKER in seeded:
+        return data
+
+    positions = data["positions"]
+    movements = data["movements"]
+
+    def find(network, pool_part):
+        for pos in positions:
+            if (pos.get("network") == network
+                    and pool_part in str(pos.get("pool") or "")):
+                return pos
+        return None
+
+    def add_movement(mov):
+        key = mov["notes"].split("]")[0] + "]"
+        if any(key in str(m.get("notes") or "") for m in movements):
+            return
+        # Movimentação equivalente lançada manualmente por Tiago
+        # (mesma posição/data/ação/valor): não duplicar.
+        for m in movements:
+            if (m.get("position_id") == mov["position_id"]
+                    and m.get("date") == mov["date"]
+                    and m.get("action") == mov["action"]
+                    and abs(_f(m.get("amount_usd"))
+                            - mov["amount_usd"]) < 0.01):
+                return
+        movements.append(mov)
+
+    def append_note(pos, text):
+        notes = str(pos.get("notes") or "")
+        if SESSION_20261225_MARKER not in notes:
+            pos["notes"] = (notes + " " + text).strip()
+
+    # --- Polygon: removida e reaberta na mesma faixa -----------------
+    polygon = find("Polygon", "WETH/USDT")
+    if polygon is not None:
+        polygon.update({
+            "capital_invested": 103.30, "current_value": 101.55,
+            "outside_balance_usd": 1.66, "fees_accumulated": 0.0,
+            "fees_collected": 0.0, "fee_tier": 0.05,
+            "range_min": 1298.6, "range_max": 1699.4,
+            "current_price": 1571.0, "opened_at": "2026-12-25",
+            "active": True, "in_range_manual": True,
+        })
+        append_note(polygon,
+            f"[{SESSION_20261225_MARKER}] Sessão 25/12: posição "
+            "antiga removida 100% com tarifas de US$ 0,87 junto, "
+            "swap de 19 USDT por WETH e reabertura na mesma faixa "
+            "1298,6–1699,4 com 0,01925 WETH + 71,901735 USDT "
+            "(~US$ 102,13); foto do print US$ 101,55, APR 30,79%, "
+            "distribuição 30,5% WETH / 69,5% USDT0. Capital = "
+            "US$ 40 antigos + US$ 63,30 de aporte novo. Saldo fora "
+            "~US$ 1,66 em WETH. Fees reinvestidas, sem dupla "
+            "contagem.")
+        add_movement(_session_movement(
+            polygon["id"], "polygon-coleta", "coleta", 0.87,
+            fees=0.87, notes="Tarifas coletadas junto com a "
+            "remoção de 100% e reinvestidas no novo aporte."))
+        add_movement(_session_movement(
+            polygon["id"], "polygon-fechamento", "fechamento", 40.50,
+            gas=0.01, notes="Remoção de 100% da posição anterior "
+            "(0,007 WETH + 29,54 USDT, aprox.)."))
+        add_movement(_session_movement(
+            polygon["id"], "polygon-aumento", "aumento", 63.30,
+            gas=0.04, notes="Aporte externo novo alocado à "
+            "Polygon (Cofrinho Pool + excedente da TV, via Binance "
+            "Pix -> USDT -> saque rede Polygon POS). Gas total da "
+            "sessão na Polygon ~US$ 0,04."))
+        add_movement(_session_movement(
+            polygon["id"], "polygon-swap", "rebalanceamento", 19.0,
+            notes="Swap de 19 USDT por 0,01211 WETH para a "
+            "proporção da faixa."))
+        add_movement(_session_movement(
+            polygon["id"], "polygon-abertura", "abertura", 102.13,
+            gas=0.02, notes="Reabertura WETH/USDT0 0,05%: "
+            "0,01925 WETH + 71,901735 USDT, faixa 1298,6–1699,4. "
+            "Depósito inclui principal antigo e fees "
+            "reinvestidas; capital novo é só o aumento de 63,30."))
+
+    # --- Solana: Harvest + ponte + adição na posição existente -------
+    sol = find("Solana", "SOL/USDC")
+    if sol is not None:
+        sol.update({
+            "capital_invested": 82.52, "current_value": 77.92,
+            "outside_balance_usd": 1.06, "fees_accumulated": 0.0,
+            "fees_collected": 0.0, "fee_tier": 0.04,
+            "range_min": 45.998521, "range_max": 71.994292,
+            "current_price": 61.07, "active": True,
+            "in_range_manual": True,
+        })
+        append_note(sol,
+            f"[{SESSION_20261225_MARKER}] Sessão 25/12: Harvest "
+            "de ~US$ 0,58 (0,283076 USDC + 0,004115 SOL), ponte "
+            "Relay 42,2 USDT (Polygon) -> 42,11 USDC (Solana), "
+            "swaps USDC->SOL para a proporção e adição na posição "
+            "existente, sem fechar. Foto: US$ 77,92, APR 11,94%, "
+            "idle US$ 1,06 de gas. Capital = US$ 40,32 (regra de "
+            "ouro) + US$ 42,20 de aporte novo. Fees reinvestidas, "
+            "sem dupla contagem.")
+        add_movement(_session_movement(
+            sol["id"], "solana-coleta", "coleta", 0.58, fees=0.58,
+            gas=0.01, notes="Harvest Raydium: 0,283076 USDC + "
+            "0,004115 SOL, reinvestido. Gas estimado ~US$ 0,01."))
+        add_movement(_session_movement(
+            sol["id"], "solana-aumento", "aumento", 42.20, gas=0.09,
+            notes="Aporte externo novo via ponte Relay: 42,2 USDT "
+            "na Polygon -> 42,11 USDC na Solana (custo ~US$ 0,09 "
+            "registrado como gas/custo da ponte)."))
+        add_movement(_session_movement(
+            sol["id"], "solana-swap", "rebalanceamento", 14.40,
+            notes="Swaps de 13,3 + 1,1 USDC por SOL para a "
+            "proporção de depósito (~36% SOL / 64% USDC) e "
+            "adição na posição existente."))
+
+    # --- CASHCAT: removida e reaberta em faixa mais estreita ---------
+    cashcat = find("Robinhood Chain", "CASHCAT")
+    if cashcat is not None:
+        cashcat.update({
+            "capital_invested": 35.98, "current_value": 40.62,
+            "outside_balance_usd": 1.52, "fees_accumulated": 0.0,
+            "fees_collected": 0.0, "fee_tier": 0.30,
+            "range_min": 0.0335, "range_max": 0.0766,
+            "current_price": 0.0479, "opened_at": "2026-12-25",
+            "active": True, "in_range_manual": True,
+        })
+        append_note(cashcat,
+            f"[{SESSION_20261225_MARKER}] Sessão 25/12: posição "
+            "antiga removida (265,93 CASHCAT + 0,006 ETH, tarifas "
+            "de US$ 0,34 incluídas), ponte Relay 18,3 USDT -> "
+            "0,0116142 ETH na Robinhood, swap de 0,0077 ETH por "
+            "CASHCAT e reabertura em faixa -29,73%/+59,86% "
+            "(~US$ 0,0335–0,0766), depósito ~500 CASHCAT + "
+            "0,0118 ETH. Foto: US$ 40,62, APR 56,81%, "
+            "distribuição 56,38% CASHCAT / 43,62% WETH. Capital "
+            "= envelope degen US$ 17,68 + US$ 18,30 de aporte "
+            "novo (~R$ 100). Saldo fora ~US$ 1,52. Fees "
+            "reinvestidas, sem dupla contagem.")
+        add_movement(_session_movement(
+            cashcat["id"], "cashcat-coleta", "coleta", 0.34,
+            fees=0.34, notes="Tarifas coletadas junto com a "
+            "remoção (3,47 CASHCAT + WETH, US$ 0,167 + 0,173) e "
+            "reinvestidas."))
+        add_movement(_session_movement(
+            cashcat["id"], "cashcat-fechamento", "fechamento", 22.15,
+            gas=0.02, notes="Remoção de 100% da faixa ampla "
+            "anterior: 265,93 CASHCAT + 0,006 ETH."))
+        add_movement(_session_movement(
+            cashcat["id"], "cashcat-aumento", "aumento", 18.30,
+            gas=0.05, notes="Aporte externo novo (~R$ 100) via "
+            "ponte Relay: 18,3 USDT na Polygon -> 0,0116142 ETH "
+            "na Robinhood Chain."))
+        add_movement(_session_movement(
+            cashcat["id"], "cashcat-swap", "rebalanceamento", 12.08,
+            notes="Swap de 0,0077 ETH por CASHCAT para a "
+            "proporção da faixa nova."))
+        add_movement(_session_movement(
+            cashcat["id"], "cashcat-abertura", "abertura", 40.62,
+            gas=0.03, notes="Reabertura CASHCAT/WETH 0,3% em "
+            "-29,73%/+59,86%: ~500 CASHCAT + 0,0118 ETH. "
+            "Depósito inclui principal antigo e fees "
+            "reinvestidas; capital novo é só o aumento de 18,30."))
+
+    seeded.append(SESSION_20261225_MARKER)
+    return data
+
 def seed_data():
     """Dados iniciais no estado de 2026-12-14 à noite.
 
@@ -1235,8 +1431,8 @@ def seed_data():
     }
     # Seed do zero já nasce no estado atual (pós-noite de 2026-12-14):
     # CHUMP encerrada, Polygon na faixa nova, CASHCAT aberta.
-    return apply_cashcat_nft_correction(
-        apply_night_20261214(data))
+    return apply_session_20261225(apply_cashcat_nft_correction(
+        apply_night_20261214(data)))
 
 
 def _f(value, default=0.0):
@@ -1591,8 +1787,9 @@ def migrate_data(raw):
                            "settings", "favorites")}
     data.update({"positions": positions, "movements": movements,
                  "settings": settings, "favorites": favorites})
-    return apply_cashcat_nft_correction(apply_night_20261214(
-        ensure_sol_position(ensure_chump_position(data))))
+    return apply_session_20261225(apply_cashcat_nft_correction(
+        apply_night_20261214(
+            ensure_sol_position(ensure_chump_position(data)))))
 
 
 # ----------------------------------------------------------------------
@@ -4256,7 +4453,7 @@ def _render_save_favorite(data, rows, source, key_prefix):
 
 def tab_favorites(data):
     st.subheader("⭐ Pools favoritas para estudar")
-    st.caption("Versão 19/12 · links Ramses/Aero corrigidos + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 25/12 · sessão de aporte registrada + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "Guarde aqui as pools que você quer estudar com calma "
                "— salvas da aba Oportunidades ou cadastradas à mão — "
                "com links, status, notas e o progresso do checklist "
@@ -4403,7 +4600,7 @@ def tab_favorites(data):
 
 def tab_guide(data):
     st.subheader("🧭 Guia de Análise — sequência para avaliar uma pool")
-    st.caption("Versão 19/12 · links Ramses/Aero corrigidos + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 25/12 · sessão de aporte registrada + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "É o mesmo processo usado na CHUMP, agora dentro do "
                "painel: siga as etapas na ordem, sem pular a de "
                "contrato. APR bonito não aprova pool nenhuma sozinho.")
@@ -4567,7 +4764,7 @@ def tab_guide(data):
 
 def tab_platforms(data=None):
     st.subheader("🧰 Plataformas — onde olhar cada coisa")
-    st.caption("Versão 19/12 · links Ramses/Aero corrigidos + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 25/12 · sessão de aporte registrada + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "Cada plataforma responde uma pergunta do fluxo de "
                "análise. Use as de análise só para leitura, sem "
                "conectar carteira em página não verificada; "
@@ -4645,7 +4842,7 @@ def main():
         st.title("💧 DeFi Liquidity Manager")
         st.markdown("🎯 **Escada de taxas:** R$ 1 → 2 → 3 → 5 → 10/dia, "
                     "coletando e reinvestindo.")
-        st.caption("Versão 19/12 · links Ramses/Aero corrigidos · "
+        st.caption("Versão 25/12 · sessão de aporte registrada · "
                    "Base sem BaniPool (DefiLlama) · 🧭 Guia de Análise · "
                    "⭐ Favoritas · 🧰 Plataformas · "
                    "📈 Tokens de Ações em Oportunidades")
