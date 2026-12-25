@@ -47,6 +47,11 @@ except ImportError:
     pd = None
 
 try:
+    import altair as alt
+except ImportError:  # gráficos caem para st.line_chart/bar_chart
+    alt = None
+
+try:
     import requests
 except ImportError:  # fallback urllib na camada Supabase
     requests = None
@@ -1177,6 +1182,36 @@ def apply_cashcat_nft_correction(data):
 
 
 SESSION_20261225_MARKER = "sessao-aporte-2026-12-25"
+APR_20261225_MARKER = "apr-atual-2026-12-25"
+# APR exibido pela DEX nos prints de Tiago em 2026-12-25 (foto do dia,
+# editável por posição na aba Posições; varia com volume/liquidez).
+APR_20261225 = {("Polygon", "WETH/USDT"): 30.79,
+                ("Solana", "SOL/USDC"): 11.94,
+                ("Robinhood Chain", "CASHCAT"): 56.81}
+
+
+def apply_apr_20261225(data):
+    """Preenche o APR atual das três posições uma única vez (25/12).
+
+    Idempotente pelo marcador; não sobrescreve APR já digitado por
+    Tiago e, depois do marcador, edições dele nunca são revertidas.
+    """
+    settings = data.setdefault("settings", {})
+    seeded = settings.get("seeded_positions")
+    if not isinstance(seeded, list):
+        seeded = []
+    settings["seeded_positions"] = seeded
+    if APR_20261225_MARKER in seeded:
+        return data
+    for pos in data.get("positions", []):
+        if _f(pos.get("current_apr_pct")) > 0:
+            continue
+        for (network, pool_part), apr in APR_20261225.items():
+            if (pos.get("network") == network
+                    and pool_part in str(pos.get("pool") or "")):
+                pos["current_apr_pct"] = apr
+    seeded.append(APR_20261225_MARKER)
+    return data
 
 
 def _session_movement(pos_id, key, action, amount, fees=0.0, gas=0.0,
@@ -1431,8 +1466,8 @@ def seed_data():
     }
     # Seed do zero já nasce no estado atual (pós-noite de 2026-12-14):
     # CHUMP encerrada, Polygon na faixa nova, CASHCAT aberta.
-    return apply_session_20261225(apply_cashcat_nft_correction(
-        apply_night_20261214(data)))
+    return apply_apr_20261225(apply_session_20261225(
+        apply_cashcat_nft_correction(apply_night_20261214(data))))
 
 
 def _f(value, default=0.0):
@@ -1466,6 +1501,7 @@ def normalize_position(raw):
         "current_value": _f(raw.get("current_value")),
         "outside_balance_usd": _f(outside),
         "fee_tier": _f(raw.get("fee_tier"), None) if raw.get("fee_tier") not in (None, "") else None,
+        "current_apr_pct": _f(raw.get("current_apr_pct")),
         "range_min": _f(raw.get("range_min"), None) if raw.get("range_min") not in (None, "") else None,
         "range_max": _f(raw.get("range_max"), None) if raw.get("range_max") not in (None, "") else None,
         "current_price": _f(raw.get("current_price"), None) if raw.get("current_price") not in (None, "") else None,
@@ -1787,9 +1823,9 @@ def migrate_data(raw):
                            "settings", "favorites")}
     data.update({"positions": positions, "movements": movements,
                  "settings": settings, "favorites": favorites})
-    return apply_session_20261225(apply_cashcat_nft_correction(
-        apply_night_20261214(
-            ensure_sol_position(ensure_chump_position(data)))))
+    return apply_apr_20261225(apply_session_20261225(
+        apply_cashcat_nft_correction(apply_night_20261214(
+            ensure_sol_position(ensure_chump_position(data))))))
 
 
 # ----------------------------------------------------------------------
@@ -2048,6 +2084,153 @@ def fees_per_day(positions, movements=None, today=None):
         if age:
             total += position_fees_total(pos) / max(age, MIN_FEE_AGE_DAYS)
     return total
+
+
+def fees_per_day_apr(positions):
+    """Fees/dia estimadas pelo APR atual de cada posição ativa.
+
+    soma(valor_atual * APR/365). Não zera após coleta/reabertura
+    (diferente da média histórica, que depende das fees acumuladas
+    na posição). É estimativa pelo APR de vitrine da DEX: varia com
+    volume, liquidez, tempo na faixa e preço dos tokens.
+    """
+    total = 0.0
+    for pos in positions or []:
+        if not pos.get("active", True):
+            continue
+        apr = _f(pos.get("current_apr_pct"))
+        if apr > 0:
+            total += _f(pos.get("current_value")) * apr / 100.0 / 365.0
+    return total
+
+
+def weighted_apr_pct(positions):
+    """APR médio ponderado pelo valor atual das posições ativas com APR."""
+    value = sum(_f(p.get("current_value")) for p in positions or []
+                if p.get("active", True)
+                and _f(p.get("current_apr_pct")) > 0)
+    if value <= 0:
+        return 0.0
+    return fees_per_day_apr(positions) * 365.0 / value * 100.0
+
+
+def collected_by_day(movements, days=None, today=None):
+    """Fees coletadas somadas por dia [(data, US$)], dias zerados inclusos.
+
+    Fonte: movimentações tipo "coleta" registradas no painel (manual
+    ou migração) — o painel não lê a blockchain sozinho, então a
+    barra de um dia só aparece depois que a coleta é registrada.
+    days=None: desde a primeira coleta até hoje.
+    """
+    today = today or date.today()
+    by_day = {}
+    for mov in movements or []:
+        if mov.get("action") != "coleta":
+            continue
+        when = parse_date(mov.get("date"))
+        if when and when <= today:
+            by_day[when] = by_day.get(when, 0.0) + _f(mov.get("fees_usd"))
+    if days:
+        start = today - timedelta(days=days - 1)
+    elif by_day:
+        start = min(by_day)
+    else:
+        return []
+    if (today - start).days > 366:  # histórico longo: só dias com coleta
+        return sorted(by_day.items())
+    out, cur = [], start
+    while cur <= today:
+        out.append((cur, round(by_day.get(cur, 0.0), 6)))
+        cur += timedelta(days=1)
+    return out
+
+
+# Cores fixas por pool nas barras empilhadas de coletas: a mesma pool
+# mantém a mesma cor em qualquer período, para a legenda ser legível.
+COLLECTION_POOL_COLORS = [
+    ("CHUMP", "#e74c3c"),      # vermelho — degen encerrada
+    ("CASHCAT", "#f39c12"),    # âmbar — degen atual
+    ("SOL/USDC", "#2ecc71"),   # verde — Solana
+    ("WETH/USDT", "#4a90d9"),  # azul — Polygon
+]
+COLLECTION_FALLBACK_COLORS = ["#9b59b6", "#1abc9c", "#e67e22",
+                              "#95a5a6", "#fd79a8", "#00cec9"]
+
+
+def collection_pool_label(position):
+    """Nome da pool para legenda/tooltip: "Rede · PAR"."""
+    if not position:
+        return "Pool não identificada"
+    pool = str(position.get("pool") or "Pool").strip()
+    network = str(position.get("network") or "").strip()
+    return f"{network} · {pool}" if network else pool
+
+
+def collection_kind(notes):
+    """Tipo da coleta inferido da observação da movimentação."""
+    text = str(notes or "").lower()
+    if "harvest" in text:
+        return "Harvest (coleta separada, sem remover a liquidez)"
+    if "junto com a remoção" in text or "junto com remoção" in text \
+            or "remoção de 100%" in text:
+        return "Junto com a remoção da posição"
+    return "Coleta separada"
+
+
+def collected_segments(movements, positions, days=None, today=None):
+    """Uma linha por coleta registrada, para barras empilhadas por pool.
+
+    Retorna lista de dicts {date, pool, value, kind, day_total}
+    ordenada por data. Cada coleta é um segmento: coletas de pools
+    diferentes no mesmo dia NÃO são fundidas numa barra só (foi o que
+    gerou a leitura errada de "coleta de US$ 3,14" em 14/12/2026, que
+    era CHUMP US$ 1,72 + Polygon US$ 1,42). Inclui posições inativas
+    (ex.: CHUMP encerrada), por isso recebe todas as posições.
+    days=None: todo o histórico; senão, últimos `days` dias.
+    """
+    today = today or date.today()
+    start = today - timedelta(days=days - 1) if days else None
+    by_id = {p.get("id"): p for p in positions or []}
+    segments = []
+    for mov in movements or []:
+        if mov.get("action") != "coleta":
+            continue
+        when = parse_date(mov.get("date"))
+        value = _f(mov.get("fees_usd"))
+        if not when or when > today or value <= 0:
+            continue
+        if start and when < start:
+            continue
+        segments.append({
+            "date": when,
+            "pool": collection_pool_label(by_id.get(mov.get("position_id"))),
+            "value": round(value, 6),
+            "kind": collection_kind(mov.get("notes")),
+        })
+    totals = {}
+    for seg in segments:
+        totals[seg["date"]] = totals.get(seg["date"], 0.0) + seg["value"]
+    for seg in segments:
+        seg["day_total"] = round(totals[seg["date"]], 6)
+    segments.sort(key=lambda s: (s["date"], s["pool"]))
+    return segments
+
+
+def collection_color_scale(pool_labels):
+    """(domínio, cores) do Altair com cor fixa por pool conhecida."""
+    domain, colors, fallback = [], [], 0
+    for label in pool_labels:
+        if label in domain:
+            continue
+        domain.append(label)
+        color = next((c for key, c in COLLECTION_POOL_COLORS
+                      if key in label), None)
+        if color is None:
+            color = COLLECTION_FALLBACK_COLORS[
+                fallback % len(COLLECTION_FALLBACK_COLORS)]
+            fallback += 1
+        colors.append(color)
+    return domain, colors
 
 
 def collected_last_days(movements, days=30, today=None):
@@ -3113,6 +3296,19 @@ def _position_form_fields(prefix, pos=None):
                                     key=f"{prefix}_value")
     active = c3.checkbox("Posição ativa", value=bool(pos.get("active", True)),
                          key=f"{prefix}_active")
+    c1, c2 = st.columns(2)
+    current_apr = c1.number_input(
+        "APR atual da posição (%)", min_value=0.0, step=0.1,
+        value=float(pos.get("current_apr_pct") or 0.0),
+        key=f"{prefix}_current_apr",
+        help="APR que a DEX mostra hoje para esta posição (ex.: 30,79). "
+             "É dele que sai a estimativa de fees/dia da aba Meta & "
+             "Coletas; atualize quando conferir a posição. Varia com "
+             "volume e liquidez — não é garantia.")
+    c2.caption("Fees/dia estimadas desta posição: "
+               + (fmt_usd(current_value * current_apr / 100.0 / 365.0)
+                  if current_apr > 0 else "— (informe o APR atual)")
+               + "/dia pelo APR atual.")
     c1, c2, c3 = st.columns(3)
     fees_acc = c1.number_input("Fees acumuladas na pool (US$)", min_value=0.0, step=0.1,
                                value=float(pos.get("fees_accumulated") or 0.0),
@@ -3146,6 +3342,7 @@ def _position_form_fields(prefix, pos=None):
     return {
         "network": network, "protocol": protocol.strip(), "pool": pool.strip(),
         "type": ptype, "fee_tier": fee_tier or None,
+        "current_apr_pct": current_apr,
         "opened_at": opened.isoformat(), "capital_invested": capital,
         "current_value": current_value, "active": active,
         "fees_accumulated": fees_acc, "fees_collected": fees_col,
@@ -3317,7 +3514,80 @@ def _projection_section(data, total_patrimony_usd, usd_brl):
                       for _, rate in scenarios]
     horizon = max([m for m in months_base if m] + [12])
     horizon = min(horizon, 360)
-    if pd is not None:
+    if pd is not None and alt is not None:
+        # Escala logarítmica: sem ela, patrimônio de ~R$ 1 mil some
+        # colado no zero num gráfico que vai até R$ 100 mil e só a
+        # curva mais forte parece subir. No log, cada degrau vertical
+        # é "dobrar o valor" e as três curvas + a estrela aparecem.
+        rows_chart = []
+        for (label, rate), months in zip(scenarios, months_base):
+            name = f"{label} · {rate:.0f}% a.a."
+            if months:
+                name += f" → meta em {format_months_pt(months)}"
+            curve = projection_curve(initial, monthly, rate, horizon)
+            for m, v in enumerate(curve):
+                if v > 0:
+                    rows_chart.append({"Anos": m / 12.0, "Valor": v,
+                                       "Cenário": name})
+        df_chart = pd.DataFrame(rows_chart)
+        lines = alt.Chart(df_chart).mark_line(strokeWidth=2.5).encode(
+            x=alt.X("Anos:Q", title="Anos a partir de hoje"),
+            y=alt.Y("Valor:Q", title="Patrimônio (R$, escala log)",
+                    scale=alt.Scale(type="log",
+                                    domain=[max(min(initial, current_brl)
+                                                * 0.7, 100.0),
+                                            goal * 1.3]),
+                    axis=alt.Axis(format=",.0f")),
+            color=alt.Color("Cenário:N", title="Cenário",
+                            legend=alt.Legend(orient="bottom")),
+            tooltip=[alt.Tooltip("Cenário:N"),
+                     alt.Tooltip("Anos:Q", format=".1f"),
+                     alt.Tooltip("Valor:Q", format=",.0f",
+                                 title="R$")])
+        goal_line = alt.Chart(pd.DataFrame(
+            {"Valor": [goal]})).mark_rule(
+                color="#8b919e", strokeDash=[6, 4]).encode(y="Valor:Q")
+        star = alt.Chart(pd.DataFrame([{
+            "Anos": 0.0, "Valor": max(current_brl, 1.0),
+            "rotulo": f"⭐ Você está aqui: {fmt_brl(current_brl)} "
+                      f"({fmt_pct(pct_goal, 2)} da meta)"}])
+            ).mark_point(shape="star", size=420, filled=True,
+                         color="#ffd166",
+                         stroke="#7a5b00").encode(
+            x="Anos:Q", y="Valor:Q",
+            tooltip=[alt.Tooltip("rotulo:N", title="Hoje")])
+        star_label = alt.Chart(pd.DataFrame([{
+            "Anos": 0.0, "Valor": max(current_brl, 1.0),
+            "rotulo": f"⭐ {fmt_brl(current_brl)}"}])
+            ).mark_text(align="left", dx=10, dy=-4, fontSize=13,
+                        fontWeight="bold", color="#ffd166").encode(
+            x="Anos:Q", y="Valor:Q", text="rotulo:N")
+        st.altair_chart((lines + goal_line + star + star_label).properties(
+            height=380), use_container_width=True)
+        st.caption("Eixo vertical em R$ em escala logarítmica (cada "
+                   "degrau = dobrar o valor): é o que deixa a estrela "
+                   "⭐ do seu patrimônio atual e as três curvas visíveis "
+                   "ao mesmo tempo. Linha tracejada = meta. Curvas do "
+                   f"cenário de referência: {fmt_brl(initial)} iniciais + "
+                   f"{fmt_brl(monthly)}/mês, reinvestindo tudo.")
+        # Zoom linear nos primeiros anos, onde ele está agora.
+        zoom_months = min(horizon, 36)
+        df_zoom = df_chart[df_chart["Anos"] <= zoom_months / 12.0]
+        zoom = alt.Chart(df_zoom).mark_line(strokeWidth=2.5).encode(
+            x=alt.X("Anos:Q", title="Anos a partir de hoje"),
+            y=alt.Y("Valor:Q", title="Patrimônio (R$)",
+                    axis=alt.Axis(format=",.0f")),
+            color=alt.Color("Cenário:N", legend=None),
+            tooltip=[alt.Tooltip("Cenário:N"),
+                     alt.Tooltip("Anos:Q", format=".1f"),
+                     alt.Tooltip("Valor:Q", format=",.0f", title="R$")])
+        st.markdown("**🔍 Zoom: primeiros 3 anos** (escala normal)")
+        st.altair_chart((zoom + star + star_label).properties(height=260),
+                        use_container_width=True)
+        st.caption("No zoom dá para ver a estrela ⭐ de hoje e como cada "
+                   "cenário sai do lugar nos primeiros anos — é a parte "
+                   "do caminho que você está vivendo agora.")
+    elif pd is not None:
         chart = {"Anos": [m / 12.0 for m in range(horizon + 1)]}
         for (label, rate), months in zip(scenarios, months_base):
             name = f"{label} · {rate:.0f}% a.a."
@@ -3326,17 +3596,10 @@ def _projection_section(data, total_patrimony_usd, usd_brl):
             chart[name] = [v / 1000.0 for v in
                            projection_curve(initial, monthly, rate, horizon)]
         chart["Meta"] = [goal / 1000.0] * (horizon + 1)
-        # Marcador "você está aqui": ponto único no mês 0, no nível do
-        # patrimônio atual (o resto da série fica vazio de propósito).
         chart["⭐ Você está aqui"] = [current_brl / 1000.0] + [None] * horizon
         st.line_chart(pd.DataFrame(chart).set_index("Anos"))
-        st.caption("Eixo vertical em mil R$. Curvas do cenário de "
-                   f"referência: {fmt_brl(initial)} iniciais + "
-                   f"{fmt_brl(monthly)}/mês, reinvestindo tudo. A estrela "
-                   "no canto inferior esquerdo é o seu patrimônio atual "
-                   "nas pools — no começo ela fica colada no zero porque "
-                   "a escala vai até a meta; o percentual exato está nos "
-                   "cards acima.")
+        st.caption("Eixo vertical em mil R$. A estrela no canto inferior "
+                   "esquerdo é o seu patrimônio atual nas pools.")
 
     rows = []
     for (label, rate), m_base, m_cur in zip(scenarios, months_base,
@@ -3418,11 +3681,21 @@ def tab_meta(data):
     total_patrimony = sum(position_patrimony(p) for p in positions)
     total_fees = sum(position_fees_total(p) for p in positions)
     net = total_patrimony - total_capital
-    per_day_usd = fees_per_day(positions, movements)
+    # Estimativa principal: APR atual de cada posição (não zera após
+    # coleta/reabertura). Sem APR informado, cai para a média
+    # histórica de fees/idade como reserva.
+    per_day_apr = fees_per_day_apr(positions)
+    apr_weighted = weighted_apr_pct(positions)
+    total_principal_now = sum(_f(p["current_value"]) for p in positions)
+    per_day_usd = per_day_apr if per_day_apr > 0 else fees_per_day(
+        positions, movements)
     per_day_brl = per_day_usd * usd_brl
     progress = (per_day_brl / goal_brl * 100.0) if goal_brl > 0 else 0.0
-    needed = capital_needed_for_goal(goal_brl / usd_brl if usd_brl else 0,
-                                     per_day_usd, total_capital)
+    next_goal_brl = next((g for g in GOAL_LADDER_BRL if g > per_day_brl),
+                         goal_brl)
+    needed = capital_needed_for_goal(
+        next_goal_brl / usd_brl if usd_brl else 0, per_day_usd,
+        total_principal_now if per_day_apr > 0 else total_capital)
     in_count = sum(1 for p in positions if in_range(p))
     collected_30d = collected_last_days(movements, 30)
 
@@ -3432,24 +3705,35 @@ def tab_meta(data):
               delta=f"{fmt_usd(per_day_usd)}/dia")
     c2.metric("Meta", f"{fmt_brl(goal_brl)}/dia",
               delta=f"{progress:.0f}% da meta")
-    c3.metric("Capital p/ meta no ritmo atual",
+    c3.metric(f"Capital p/ próxima meta ({fmt_brl(next_goal_brl)}/dia)",
               fmt_brl(needed * usd_brl) if needed else "—",
-              delta=fmt_usd(needed) if needed else "sem fees ainda")
+              delta=(fmt_usd(needed) + " no APR médio atual"
+                     if needed else "informe o APR das posições"))
     c4.metric("Coletado últimos 30 dias", fmt_usd(collected_30d))
     st.progress(min(progress / 100.0, 1.0),
                 text=f"Progresso rumo a {fmt_brl(goal_brl)}/dia: {progress:.1f}%")
-    st.caption("Fees/dia = (fees pendentes + coletadas) de cada posição ativa "
-               "divididas pela idade, com piso de 7 dias para posição nova não "
-               "inflar a estimativa. Fees pendentes já são suas, mas o valor em "
-               "USD varia com o preço dos tokens até coletar — coletar trava o "
-               "valor. É média histórica, não garantia: fora da faixa a coleta "
-               "para, e volume/APR variam.")
+    if per_day_apr > 0:
+        st.caption("Fees/dia = estimativa pelo APR atual de cada posição "
+                   f"(valor × APR ÷ 365; APR médio ponderado "
+                   f"{fmt_pct(apr_weighted, 1)}). Não zera quando você "
+                   "coleta ou reabre a posição — mas é foto do APR de "
+                   "hoje: varia com volume, liquidez e tempo na faixa, "
+                   "e fora da faixa a coleta para. Atualize o APR de "
+                   "cada posição na aba Posições ao conferir na DEX. "
+                   "O coletado de 30 dias ao lado é o valor real já "
+                   "registrado nas movimentações.")
+    else:
+        st.caption("Fees/dia = média histórica (fees ÷ idade da posição). "
+                   "Informe o APR atual de cada posição na aba Posições "
+                   "para a estimativa passar a usar o ritmo de hoje e "
+                   "não zerar após coleta/reabertura.")
 
     st.subheader("📈 Escada de metas (R$/dia em taxas)")
     ladder = []
     for goal in GOAL_LADDER_BRL:
         need_usd = capital_needed_for_goal(
-            goal / usd_brl if usd_brl else 0, per_day_usd, total_capital)
+            goal / usd_brl if usd_brl else 0, per_day_usd,
+            total_principal_now if per_day_apr > 0 else total_capital)
         ladder.append({
             "Meta": f"{fmt_brl(goal)}/dia",
             "Progresso": fmt_pct(per_day_brl / goal * 100.0 if goal else None),
@@ -3468,6 +3752,115 @@ def tab_meta(data):
                "para pools extremas. Capital necessário supõe o mesmo ritmo de "
                "fees por real investido; pools de APR maior pedem menos capital, "
                "mas com risco muito maior de IL e de queda do token.")
+
+    st.subheader("🟩 Fees coletadas por dia (por pool)")
+    window = st.radio("Período", ["7 dias", "30 dias", "Tudo"],
+                      index=1, horizontal=True, key="coletas_janela")
+    days_window = {"7 dias": 7, "30 dias": 30}.get(window)
+    # Todas as posições (inclusive encerradas, ex.: CHUMP) para a
+    # legenda identificar a pool de cada segmento.
+    segments = collected_segments(movements, data["positions"],
+                                  days_window)
+    series = collected_by_day(movements, days_window)
+    if segments:
+        if pd is not None and alt is not None:
+            df_seg = pd.DataFrame([{
+                "Data": s["date"].isoformat(),
+                "Pool": s["pool"],
+                "Fees coletadas (US$)": s["value"],
+                "Tipo": s["kind"],
+                "Total do dia (US$)": s["day_total"],
+            } for s in segments])
+            domain, colors = collection_color_scale(
+                [s["pool"] for s in segments])
+            x_axis = alt.X("Data:T", title="Dia da coleta",
+                           axis=alt.Axis(format="%d/%m", labelAngle=0))
+            # Camada invisível com todos os dias da janela, para o
+            # eixo manter os dias sem coleta (barra zerada).
+            layers = []
+            if series:
+                df_days = pd.DataFrame(
+                    [{"Data": d.isoformat(), "zero": 0.0}
+                     for d, _ in series])
+                layers.append(alt.Chart(df_days).mark_bar(
+                    opacity=0).encode(x=x_axis, y=alt.Y("zero:Q")))
+            bars = alt.Chart(df_seg).mark_bar(
+                cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
+                x=x_axis,
+                y=alt.Y("Fees coletadas (US$):Q", stack="zero",
+                        title="Fees coletadas (US$)"),
+                color=alt.Color(
+                    "Pool:N", title="Pool",
+                    scale=alt.Scale(domain=domain, range=colors),
+                    legend=alt.Legend(orient="bottom")),
+                order=alt.Order("Pool:N"),
+                tooltip=[
+                    alt.Tooltip("Data:T", title="Data da coleta",
+                                format="%d/%m/%Y"),
+                    alt.Tooltip("Pool:N", title="Pool"),
+                    alt.Tooltip("Fees coletadas (US$):Q",
+                                title="Valor desta coleta (US$)",
+                                format=".2f"),
+                    alt.Tooltip("Tipo:N", title="Tipo"),
+                    alt.Tooltip("Total do dia (US$):Q",
+                                title="Total do dia (US$)",
+                                format=".2f")])
+            layers.append(bars)
+            # Total do dia escrito acima de cada barra empilhada.
+            day_totals = {}
+            for s in segments:
+                day_totals[s["date"]] = s["day_total"]
+            df_tot = pd.DataFrame([{
+                "Data": d.isoformat(), "Total": v,
+                "Rótulo": fmt_usd(v),
+            } for d, v in sorted(day_totals.items())])
+            layers.append(alt.Chart(df_tot).mark_text(
+                dy=-6, fontSize=11, color="#dddddd").encode(
+                x=x_axis, y=alt.Y("Total:Q"), text="Rótulo:N"))
+            chart = layers[0]
+            for layer in layers[1:]:
+                chart = chart + layer
+            st.altair_chart(chart.properties(height=280),
+                            use_container_width=True)
+        elif pd is not None:
+            pivot = {}
+            for s in segments:
+                pivot.setdefault(s["date"].isoformat(), {})[
+                    s["pool"]] = s["value"]
+            st.bar_chart(pd.DataFrame(pivot).T.fillna(0.0))
+        total_window = sum(s["value"] for s in segments)
+        best = max(segments, key=lambda s: s["value"])
+        best_day, best_day_total = max(
+            ((s["date"], s["day_total"]) for s in segments),
+            key=lambda item: item[1])
+        st.caption(
+            f"Total no período: {fmt_usd(total_window)} · maior coleta "
+            f"individual: {fmt_usd(best['value'])} ({best['pool']}) em "
+            f"{best['date'].strftime('%d/%m/%Y')} · maior dia somando "
+            f"as pools: {fmt_usd(best_day_total)} em "
+            f"{best_day.strftime('%d/%m/%Y')}. Cada cor é uma pool: "
+            "coletas de pools diferentes no mesmo dia empilham na "
+            "mesma barra, e o número acima dela é o total do dia.")
+        if pd is not None:
+            st.dataframe(pd.DataFrame([{
+                "Data da coleta": s["date"].strftime("%d/%m/%Y"),
+                "Pool": s["pool"],
+                "Valor": fmt_usd(s["value"]),
+                "Tipo": s["kind"],
+                "Total do dia": fmt_usd(s["day_total"]),
+            } for s in segments]), width="stretch", hide_index=True)
+    else:
+        st.info("Nenhuma coleta registrada neste período ainda.")
+    st.caption("📝 Como ler: a barra marca a DATA DA COLETA, não o "
+               "período em que as taxas foram geradas — taxa que "
+               "acumulou por semanas aparece inteira no dia em que "
+               "você coletou. De onde vêm os dados: das movimentações "
+               "de coleta registradas aqui no painel (por você ou "
+               "pelas atualizações combinadas). O painel não lê a "
+               "blockchain sozinho — a barra aparece quando a coleta "
+               "é registrada na aba Movimentações. Dia sem barra = "
+               "nenhuma coleta registrada naquele dia (as taxas podem "
+               "estar acumulando na pool).")
 
     st.subheader("💰 PnL geral (todas as posições ativas)")
     total_principal = sum(_f(p["current_value"]) for p in positions)
@@ -3532,6 +3925,39 @@ def tab_meta(data):
     elif pnl_rows:
         st.table(pnl_rows)
 
+    st.subheader("🧾 Retorno realizado (desde o início)")
+    all_mov_dates = [parse_date(m.get("date")) for m in movements]
+    all_mov_dates = [d for d in all_mov_dates if d]
+    first_day = min(all_mov_dates) if all_mov_dates else None
+    period_days = (date.today() - first_day).days if first_day else None
+    profit_usd = total_patrimony - total_capital
+    collected_total = sum(_f(m.get("fees_usd")) for m in movements
+                          if m.get("action") == "coleta")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Capital acumulado (posições ativas)", fmt_usd(total_capital),
+              delta=fmt_brl(total_capital * usd_brl))
+    c2.metric("Patrimônio atual", fmt_usd(total_patrimony),
+              delta=fmt_brl(total_patrimony * usd_brl))
+    c3.metric("Lucro no período", fmt_usd(profit_usd),
+              delta=fmt_brl(profit_usd * usd_brl))
+    c4.metric("Retorno no período",
+              fmt_pct(profit_usd / total_capital * 100.0
+                      if total_capital else None, 2),
+              delta=(f"desde {first_day.strftime('%d/%m/%Y')} "
+                     f"({period_days} dias)" if first_day else "—"))
+    c1, c2 = st.columns(2)
+    c1.metric("Fees coletadas (total registrado)", fmt_usd(collected_total))
+    c2.metric("Fees coletadas (últimos 30 dias)", fmt_usd(collected_30d))
+    st.caption("Lucro = patrimônio atual (principal + saldo fora + fees "
+               "pendentes/coletadas das posições ativas) − capital "
+               "acumulado. ⚠️ Sem APR anualizado aqui de propósito: os "
+               "aportes entraram aos poucos (o maior foi em 25/12), "
+               "então anualizar o retorno do período inflaria ou "
+               "achataria o número conforme o mês. O retorno % é do "
+               "período inteiro; o ritmo de hoje é o fees/dia pelo APR "
+               "atual, no topo desta aba. Gas registrado entra no PnL "
+               "detalhado acima.")
+
     st.subheader("Resumo do portfólio")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Capital em pools", fmt_usd(total_capital))
@@ -3566,8 +3992,9 @@ def tab_positions(data):
         rows = []
         for pos in positions:
             down, up = range_distances_pct(pos)
-            age = position_age_days(pos, data["movements"])
-            fees_day = (position_fees_total(pos) / age) if age else None
+            apr = _f(pos.get("current_apr_pct"))
+            fees_day = (_f(pos.get("current_value")) * apr / 100.0 / 365.0
+                        if apr > 0 and pos.get("active", True) else None)
             rows.append({
                 "Rede": pos["network"], "Protocolo": pos["protocol"],
                 "Par": pos["pool"], "Tipo": pos["type"],
@@ -3580,7 +4007,8 @@ def tab_positions(data):
                 "Patrimônio": fmt_usd(position_patrimony(pos)),
                 "Resultado": fmt_usd(position_net_result(pos)),
                 "ROI": fmt_pct(position_roi_pct(pos), 2),
-                "Fees/dia": fmt_usd(fees_day) if fees_day is not None else "—",
+                "APR atual": fmt_pct(apr, 2) if apr > 0 else "—",
+                "Fees/dia (est. APR)": fmt_usd(fees_day) if fees_day is not None else "—",
                 "Faixa": (f"{pos['range_min']:,.2f} – {pos['range_max']:,.2f}"
                           if pos["range_min"] and pos["range_max"] else "—"),
                 "Preço atual": f"{pos['current_price']:,.2f}" if pos["current_price"] else "—",
@@ -3592,8 +4020,10 @@ def tab_positions(data):
             st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
         else:
             st.table(rows)
-        st.caption("Atualize preço atual e valores na edição abaixo para manter "
-                   "distância da faixa e fees/dia confiáveis.")
+        st.caption("Atualize preço atual, valor e APR atual na edição abaixo "
+                   "para manter distância da faixa e fees/dia confiáveis. "
+                   "Fees/dia é estimativa pelo APR atual da DEX, não média "
+                   "do passado.")
     else:
         st.info("Nenhuma posição cadastrada ainda.")
 
@@ -4453,7 +4883,7 @@ def _render_save_favorite(data, rows, source, key_prefix):
 
 def tab_favorites(data):
     st.subheader("⭐ Pools favoritas para estudar")
-    st.caption("Versão 25/12 · sessão de aporte registrada + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 25/12c · barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "Guarde aqui as pools que você quer estudar com calma "
                "— salvas da aba Oportunidades ou cadastradas à mão — "
                "com links, status, notas e o progresso do checklist "
@@ -4600,7 +5030,7 @@ def tab_favorites(data):
 
 def tab_guide(data):
     st.subheader("🧭 Guia de Análise — sequência para avaliar uma pool")
-    st.caption("Versão 25/12 · sessão de aporte registrada + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 25/12c · barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "É o mesmo processo usado na CHUMP, agora dentro do "
                "painel: siga as etapas na ordem, sem pular a de "
                "contrato. APR bonito não aprova pool nenhuma sozinho.")
@@ -4764,7 +5194,7 @@ def tab_guide(data):
 
 def tab_platforms(data=None):
     st.subheader("🧰 Plataformas — onde olhar cada coisa")
-    st.caption("Versão 25/12 · sessão de aporte registrada + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 25/12c · barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "Cada plataforma responde uma pergunta do fluxo de "
                "análise. Use as de análise só para leitura, sem "
                "conectar carteira em página não verificada; "
@@ -4842,7 +5272,7 @@ def main():
         st.title("💧 DeFi Liquidity Manager")
         st.markdown("🎯 **Escada de taxas:** R$ 1 → 2 → 3 → 5 → 10/dia, "
                     "coletando e reinvestindo.")
-        st.caption("Versão 25/12 · sessão de aporte registrada · "
+        st.caption("Versão 25/12c · barras de coletas por pool · "
                    "Base sem BaniPool (DefiLlama) · 🧭 Guia de Análise · "
                    "⭐ Favoritas · 🧰 Plataformas · "
                    "📈 Tokens de Ações em Oportunidades")
