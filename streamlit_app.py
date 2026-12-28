@@ -97,6 +97,21 @@ PROJECTION_DEFAULTS = {
 GOAL_MILESTONES_BRL = [1000.0, 2500.0, 5000.0, 10000.0, 25000.0,
                        50000.0, 75000.0, 100000.0]
 
+# Estratégia 4+1 aprovada em 2026-12-27: quatro pools principais
+# geram taxas para criar/alimentar uma quinta de maior risco. Ao
+# atingir a meta, a quinta fecha por inteiro, reforça/cria uma
+# principal e volta a zero; a nova quinta nasce da semente formada
+# só com rendimentos das principais. Valores editáveis na aba
+# Meta & Coletas e persistidos em settings.
+STRATEGY_DEFAULTS = {
+    "strategy_main_target_count": 4.0,
+    "strategy_fifth_target_usd": 50.0,
+    "strategy_seed_target_usd": 10.0,
+    "strategy_seed_accumulated_usd": 0.0,
+    "strategy_accumulated_new_brl": 46.0,
+}
+STRATEGY_FIFTH_MATCH_DEFAULT = "CASHCAT"
+
 
 # ----------------------------------------------------------------------
 # Guia de Análise, Favoritas e Plataformas (2026-12-15)
@@ -1816,6 +1831,13 @@ def migrate_data(raw):
     })
     for key, default in PROJECTION_DEFAULTS.items():
         settings[key] = _f(settings_raw.get(key), default) or default
+    for key, default in STRATEGY_DEFAULTS.items():
+        # Aqui zero pode ser valor legítimo (semente ainda zerada),
+        # então não usar "or default" como na projeção.
+        settings[key] = _f(settings_raw.get(key), default)
+    settings["strategy_fifth_match"] = str(
+        settings_raw.get("strategy_fifth_match")
+        or STRATEGY_FIFTH_MATCH_DEFAULT).strip()
     # Chaves desconhecidas de topo são preservadas (não apaga nada
     # que uma versão futura ou edição manual tenha guardado).
     data = {key: value for key, value in raw.items()
@@ -2351,6 +2373,81 @@ def goal_card_summary(data):
         "next_milestone_brl": next(
             (m for m in milestones if m > current_brl), None),
         "scenarios": scenarios,
+    }
+
+
+def strategy_cycle_summary(data):
+    """Resumo do ciclo 4+1 para o card fixo no topo do painel.
+
+    A quinta pool é identificada por um trecho editável do nome/par
+    (padrão CASHCAT). As demais posições ativas contam como
+    principais. Para a meta da quinta entram valor atual + fees
+    pendentes; fees já coletadas e saldo fora ficam fora dessa
+    conta para não inflar o progresso da manobra.
+    """
+    settings = (data or {}).get("settings") or {}
+    cfg = {key: _f(settings.get(key), default)
+           for key, default in STRATEGY_DEFAULTS.items()}
+    fifth_match = str(settings.get("strategy_fifth_match")
+                      or STRATEGY_FIFTH_MATCH_DEFAULT).strip().upper()
+    positions = [p for p in (data or {}).get("positions", [])
+                 if isinstance(p, dict) and p.get("active", True)]
+
+    def is_fifth(position):
+        if not fifth_match:
+            return False
+        haystack = " ".join(str(position.get(key) or "") for key in
+                            ("name", "pair", "token0", "token1", "notes"))
+        return fifth_match in haystack.upper()
+
+    fifth = next((p for p in positions if is_fifth(p)), None)
+    mains = [p for p in positions if p is not fifth]
+    main_total_usd = sum(position_patrimony(p) for p in mains)
+    fifth_value_usd = 0.0
+    if fifth:
+        fifth_value_usd = (_f(fifth.get("current_value"))
+                           + _f(fifth.get("fees_accumulated")))
+    target_usd = max(cfg["strategy_fifth_target_usd"], 0.0)
+    seed_target_usd = max(cfg["strategy_seed_target_usd"], 0.0)
+    seed_accumulated_usd = max(cfg["strategy_seed_accumulated_usd"], 0.0)
+    main_target_count = max(int(cfg["strategy_main_target_count"]), 1)
+    if fifth:
+        stage = (f"Formando a {len(mains) + 1}ª principal"
+                 if len(mains) < main_target_count
+                 else "Quinta crescendo para reforçar a base")
+        progress_pct = (fifth_value_usd / target_usd * 100.0
+                        if target_usd > 0 else 0.0)
+        missing_usd = max(target_usd - fifth_value_usd, 0.0)
+        next_move = (
+            f"Ao chegar a {fmt_usd(target_usd)}, fechar a quinta e "
+            + (f"criar a {len(mains) + 1}ª principal."
+               if len(mains) < main_target_count
+               else "reforçar uma principal."))
+    else:
+        stage = "Quinta zerada · formando a semente"
+        progress_pct = (seed_accumulated_usd / seed_target_usd * 100.0
+                        if seed_target_usd > 0 else 0.0)
+        missing_usd = max(seed_target_usd - seed_accumulated_usd, 0.0)
+        next_move = (f"Juntar {fmt_usd(seed_target_usd)} de taxas das "
+                     "principais para criar a nova quinta.")
+    return {
+        "cfg": cfg,
+        "fifth": fifth,
+        "fifth_name": (str(fifth.get("name") or fifth.get("pair")
+                           or fifth_match) if fifth else "Quinta zerada"),
+        "fifth_value_usd": fifth_value_usd,
+        "target_usd": target_usd,
+        "seed_target_usd": seed_target_usd,
+        "seed_accumulated_usd": seed_accumulated_usd,
+        "accumulated_new_brl": max(cfg["strategy_accumulated_new_brl"], 0.0),
+        "mains": mains,
+        "main_count": len(mains),
+        "main_target_count": main_target_count,
+        "main_total_usd": main_total_usd,
+        "stage": stage,
+        "progress_pct": progress_pct,
+        "missing_usd": missing_usd,
+        "next_move": next_move,
     }
 
 
@@ -3359,6 +3456,111 @@ def _fmt_goal_milestone(value):
     return fmt_brl(value)
 
 
+def _render_strategy_header_card(data):
+    # Card do ciclo 4+1 ao lado do card dos R$ 100 mil, acima das
+    # abas. Mostra onde o ciclo está, quanto falta para a próxima
+    # manobra e qual é essa manobra. Atualiza com as posições e os
+    # ajustes salvos na aba Meta & Coletas.
+    s = strategy_cycle_summary(data)
+    pct = s["progress_pct"]
+    bar_width = min(max(pct, 1.5 if pct > 0 else 0.0), 100.0)
+    if s["fifth"]:
+        big_value = fmt_usd(s["fifth_value_usd"])
+        big_sub = (f"de {fmt_usd(s['target_usd'])} · faltam "
+                   f"<b style='color:#ffffff'>{fmt_usd(s['missing_usd'])}</b>")
+        fifth_label = f"🔥 Quinta atual · {s['fifth_name']}"
+    else:
+        big_value = fmt_usd(s["seed_accumulated_usd"])
+        big_sub = (f"de {fmt_usd(s['seed_target_usd'])} de semente · faltam "
+                   f"<b style='color:#ffffff'>{fmt_usd(s['missing_usd'])}</b>")
+        fifth_label = "🌱 Nova quinta · ainda zerada"
+    main_chips = []
+    for index in range(s["main_target_count"]):
+        if index < len(s["mains"]):
+            position = s["mains"][index]
+            label = str(position.get("pair") or f"Principal {index + 1}")
+            icon, color = "●", "#3ddc84"
+            value = fmt_usd(position_patrimony(position))
+        else:
+            label = f"Principal {index + 1}"
+            icon, color = "○", "#8b919e"
+            value = "a criar"
+        main_chips.append(
+            f"<span style='color:{color};white-space:nowrap'>"
+            f"{icon} {label} · {value}</span>")
+    mini_box = ("background:rgba(255,255,255,0.05);"
+                "border:1px solid rgba(255,255,255,0.10);"
+                "border-radius:10px;padding:8px 10px")
+    mini_label = ("font-size:0.72rem;letter-spacing:0.04em;"
+                  "text-transform:uppercase;color:#aeb4c0")
+    mini_value = "font-size:1.02rem;font-weight:700;color:#ffffff"
+    mini_sub = "font-size:0.78rem;color:#c9ccd4"
+    st.markdown(f"""
+    <div style='background:linear-gradient(135deg,#1d1a2e,#1e2129 55%,#262a33);
+                border:1px solid #6d5bd0;border-radius:16px;
+                padding:16px 18px 14px;height:100%;
+                box-shadow:0 8px 24px rgba(0,0,0,0.35);color:#fafafa'>
+      <div style='display:flex;justify-content:space-between;
+                  align-items:flex-start;gap:12px;flex-wrap:wrap'>
+        <div>
+          <div style='font-size:1.18rem;font-weight:800;line-height:1.2'>
+            🔄 Ciclo 4+1 · {s["stage"]}</div>
+          <div style='font-size:0.85rem;color:#c9ccd4;margin-top:2px'>
+            {fifth_label}</div>
+        </div>
+        <div style='background:#e7e2ff;color:#35246e;font-weight:800;
+                    border-radius:999px;padding:4px 12px;
+                    font-size:0.95rem;white-space:nowrap'>
+          {s["main_count"]} de {s["main_target_count"]} principais</div>
+      </div>
+      <div style='display:flex;justify-content:space-between;
+                  align-items:baseline;gap:12px;flex-wrap:wrap;
+                  margin-top:10px'>
+        <div style='font-size:1.9rem;font-weight:800;line-height:1.1'>
+          {big_value}</div>
+        <div style='font-size:0.9rem;color:#c9ccd4;text-align:right'>
+          {big_sub}<br>{fmt_pct(pct, 1)} da próxima manobra</div>
+      </div>
+      <div title='{fmt_pct(pct, 1)} da próxima manobra'
+           style='height:10px;background:#10131a;border-radius:999px;
+                  border:1px solid rgba(255,255,255,0.12);
+                  margin-top:10px;overflow:hidden'>
+        <div style='height:100%;width:{bar_width:.2f}%;
+                    background:linear-gradient(90deg,#8b7cf6,#ffd166);
+                    border-radius:999px'></div>
+      </div>
+      <div style='display:flex;gap:10px;flex-wrap:wrap;
+                  font-size:0.78rem;margin-top:8px'>
+        {"".join(main_chips)}
+      </div>
+      <div style='display:grid;
+                  grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+                  gap:8px;margin-top:12px'>
+        <div style='{mini_box}'>
+          <div style='{mini_label}'>🧱 Base principal</div>
+          <div style='{mini_value}'>{fmt_usd(s["main_total_usd"])}</div>
+          <div style='{mini_sub}'>{s["main_count"]} pool(s) trabalhando</div>
+        </div>
+        <div style='{mini_box}'>
+          <div style='{mini_label}'>💪 Acumulado p/ aporte</div>
+          <div style='{mini_value}'>{fmt_brl(s["accumulated_new_brl"])}</div>
+          <div style='{mini_sub}'>atualizar na aba Meta &amp; Coletas</div>
+        </div>
+        <div style='{mini_box}'>
+          <div style='{mini_label}'>🌱 Semente da próxima quinta</div>
+          <div style='{mini_value}'>{fmt_usd(s["seed_target_usd"])}</div>
+          <div style='{mini_sub}'>só com taxas das principais</div>
+        </div>
+      </div>
+      <div style='margin-top:12px;font-size:0.92rem;font-weight:700;
+                  color:#ffd166'>Próxima manobra: {s["next_move"]}</div>
+      <div style='margin-top:4px;font-size:0.76rem;color:#aeb4c0'>
+        A quinta fecha por inteiro e volta a zero; a nova nasce dos
+        rendimentos da base. Atualiza com as posições registradas.</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+
 def _render_goal_header_card(data):
     # Card de incentivo no canto superior direito, acima das abas:
     # por ficar fora das abas, continua visível em qualquer uma
@@ -3969,6 +4171,48 @@ def tab_meta(data):
     c4.metric("Posições na faixa", f"{in_count} / {len(positions)}")
 
     _projection_section(data, total_patrimony, usd_brl)
+
+    with st.expander("🔄 Ajustar ciclo 4+1 (quinta, meta, semente e acumulado)"):
+        cycle = strategy_cycle_summary(data)
+        st.caption("A quinta é identificada por um trecho do nome/par da "
+                   "posição ativa. Ao fechar a quinta, troque esse trecho "
+                   "para a próxima pool de risco ou deixe um nome que não "
+                   "exista para o card mostrar a quinta zerada e a semente.")
+        with st.form("strategy_cycle_form"):
+            fifth_match = st.text_input(
+                "Trecho que identifica a quinta pool",
+                value=str(settings.get("strategy_fifth_match")
+                          or STRATEGY_FIFTH_MATCH_DEFAULT))
+            c1, c2, c3 = st.columns(3)
+            main_target = c1.number_input(
+                "Pools principais na meta", min_value=1.0, max_value=10.0,
+                step=1.0, value=float(cycle["main_target_count"]))
+            fifth_target = c2.number_input(
+                "Meta da quinta (US$)", min_value=0.0, step=5.0,
+                value=float(cycle["target_usd"]))
+            accumulated_new = c3.number_input(
+                "Acumulado p/ próximo aporte (R$)", min_value=0.0,
+                step=1.0, value=float(cycle["accumulated_new_brl"]))
+            c1, c2 = st.columns(2)
+            seed_target = c1.number_input(
+                "Semente da nova quinta (US$)", min_value=0.0, step=1.0,
+                value=float(cycle["seed_target_usd"]))
+            seed_accumulated = c2.number_input(
+                "Semente já acumulada (US$)", min_value=0.0, step=0.5,
+                value=float(cycle["seed_accumulated_usd"]))
+            if st.form_submit_button("Salvar ciclo 4+1"):
+                data["settings"] = {
+                    **data["settings"],
+                    "strategy_fifth_match": fifth_match.strip(),
+                    "strategy_main_target_count": main_target,
+                    "strategy_fifth_target_usd": fifth_target,
+                    "strategy_seed_target_usd": seed_target,
+                    "strategy_seed_accumulated_usd": seed_accumulated,
+                    "strategy_accumulated_new_brl": accumulated_new,
+                }
+                save_data(data)
+                st.success("Ciclo 4+1 salvo.")
+                st.rerun()
 
     with st.expander("⚙️ Ajustar meta e câmbio"):
         with st.form("settings_form"):
@@ -4883,7 +5127,7 @@ def _render_save_favorite(data, rows, source, key_prefix):
 
 def tab_favorites(data):
     st.subheader("⭐ Pools favoritas para estudar")
-    st.caption("Versão 25/12c · barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 27/12 · ciclo 4+1 no topo + barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "Guarde aqui as pools que você quer estudar com calma "
                "— salvas da aba Oportunidades ou cadastradas à mão — "
                "com links, status, notas e o progresso do checklist "
@@ -5030,7 +5274,7 @@ def tab_favorites(data):
 
 def tab_guide(data):
     st.subheader("🧭 Guia de Análise — sequência para avaliar uma pool")
-    st.caption("Versão 25/12c · barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 27/12 · ciclo 4+1 no topo + barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "É o mesmo processo usado na CHUMP, agora dentro do "
                "painel: siga as etapas na ordem, sem pular a de "
                "contrato. APR bonito não aprova pool nenhuma sozinho.")
@@ -5194,7 +5438,7 @@ def tab_guide(data):
 
 def tab_platforms(data=None):
     st.subheader("🧰 Plataformas — onde olhar cada coisa")
-    st.caption("Versão 25/12c · barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
+    st.caption("Versão 27/12 · ciclo 4+1 no topo + barras de coletas por pool + Base DefiLlama/Guia/Favoritas/Plataformas/Tokens de Ações. "
                "Cada plataforma responde uma pergunta do fluxo de "
                "análise. Use as de análise só para leitura, sem "
                "conectar carteira em página não verificada; "
@@ -5263,22 +5507,21 @@ def main():
                  "Nada foi sobrescrito.")
         return
 
-    # Cabeçalho em duas colunas: título à esquerda e card da meta
-    # dos R$ 100 mil à direita, acima das abas — assim o card fica
-    # visível em todas elas (Meta & Coletas, Posições, etc.).
-    head_left, head_right = st.columns([1.05, 1.0],
-                                       vertical_alignment="center")
+    # Cabeçalho enxuto em cima e, logo abaixo, os dois cards de
+    # incentivo lado a lado: ciclo 4+1 à esquerda e meta dos
+    # R$ 100 mil à direita. Ficam acima das abas, visíveis em todas
+    # elas; no celular as colunas do Streamlit empilham.
+    st.title("💧 DeFi Liquidity Manager")
+    st.markdown("🎯 **Escada de taxas:** R$ 1 → 2 → 3 → 5 → 10/dia, "
+                "coletando e reinvestindo.")
+    st.caption("Versão 27/12 · ciclo 4+1 no topo · barras de coletas · "
+               "Base DefiLlama · Guia · Favoritas · Plataformas · "
+               f"Tokens de Ações · dados em {storage_label()} · "
+               "nunca informe seed phrase/chave privada aqui.")
+    head_left, head_right = st.columns([1.0, 1.0],
+                                       vertical_alignment="top")
     with head_left:
-        st.title("💧 DeFi Liquidity Manager")
-        st.markdown("🎯 **Escada de taxas:** R$ 1 → 2 → 3 → 5 → 10/dia, "
-                    "coletando e reinvestindo.")
-        st.caption("Versão 25/12c · barras de coletas por pool · "
-                   "Base sem BaniPool (DefiLlama) · 🧭 Guia de Análise · "
-                   "⭐ Favoritas · 🧰 Plataformas · "
-                   "📈 Tokens de Ações em Oportunidades")
-        st.caption("Coleta de taxas em pools de liquidez · dados em "
-               f"{storage_label()} · nunca informe seed phrase/chave "
-               "privada de carteira aqui.")
+        _render_strategy_header_card(data)
     with head_right:
         _render_goal_header_card(data)
     (tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8) = st.tabs([
